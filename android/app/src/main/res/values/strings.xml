@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 控制中心快捷开关的名称：编辑页/可用列表显示的是这个静态 label，
+         磁贴本身运行时会按状态改成「开始骑行/骑行中/已暂停」。 -->
+    <string name="ride_tile_label">开始骑行</string>
+</resources>

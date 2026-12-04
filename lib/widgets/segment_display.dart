@@ -214,10 +214,10 @@ class SegmentNumber extends StatelessWidget {
   }
 }
 
-/// HH:MM 骑行时间：与速度数字同族的 DSEG7 数码管。
+/// 骑行时间数码管：与速度数字同族的 DSEG7 风格。
 ///
-/// 冒号不依赖字体是否内置 `:` 字形，改为自己画两个圆点：熄灭时与数字的
-/// ghost 底纹同色，点亮时与数字同色，风格完全一致。
+/// 支持 `mm:ss`，超过 1 小时为 `h:mm:ss`。冒号不依赖字体是否内置 `:` 字形，
+/// 改为自己画两个圆点：熄灭时与数字的 ghost 底纹同色，点亮时与数字同色。
 class SegmentClock extends StatelessWidget {
   const SegmentClock({
     super.key,
@@ -230,7 +230,7 @@ class SegmentClock extends StatelessWidget {
     this.semanticsLabel,
   });
 
-  /// `HH:MM`；其它格式按无数据处理（只留熄灭底纹）。
+  /// `mm:ss` 或 `h:mm:ss`；其它格式按无数据处理（只留熄灭底纹）。
   final String text;
   final bool colonLit;
 
@@ -243,12 +243,12 @@ class SegmentClock extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final parts = text.split(':');
-    final valid = parts.length == 2 &&
-        parts[0].isNotEmpty &&
-        parts[1].isNotEmpty;
-    final hours = valid ? parts[0] : null;
-    final minutes = valid ? parts[1] : null;
+    final rawParts = text.split(':');
+    final valid = (rawParts.length == 2 || rawParts.length == 3) &&
+        rawParts.every((p) => p.isNotEmpty);
+    final parts = valid
+        ? rawParts
+        : List<String?>.filled(rawParts.length == 3 ? 3 : 2, null);
     final dot = height * 0.11;
     final lit = valid && colonLit;
 
@@ -264,43 +264,45 @@ class SegmentClock extends StatelessWidget {
           ),
         );
 
+    Widget colon() => Column(
+          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            colonDot(),
+            SizedBox(height: height * 0.18),
+            colonDot(),
+          ],
+        );
+
+    final children = <Widget>[];
+    for (var i = 0; i < parts.length; i++) {
+      if (i > 0) {
+        children.addAll([
+          SizedBox(width: height * 0.11),
+          colon(),
+          SizedBox(width: height * 0.11),
+        ]);
+      }
+      children.add(SegmentNumber(
+        text: parts[i],
+        // 小时位可能是 1 位数（如 1:02:05），分钟/秒固定两位。
+        integerDigits: valid ? (rawParts[i].length > 1 ? 2 : 1) : 2,
+        fractionDigits: 0,
+        padInteger: false,
+        height: height,
+        color: color,
+        ghostColor: ghostColor,
+        glowColor: glowColor,
+      ));
+    }
+
     return Semantics(
       label: semanticsLabel ?? '骑行时间 $text',
       child: ExcludeSemantics(
         child: Row(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            SegmentNumber(
-              text: hours,
-              integerDigits: 2,
-              fractionDigits: 0,
-              height: height,
-              color: color,
-              ghostColor: ghostColor,
-              glowColor: glowColor,
-            ),
-            SizedBox(width: height * 0.11),
-            Column(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                colonDot(),
-                SizedBox(height: height * 0.18),
-                colonDot(),
-              ],
-            ),
-            SizedBox(width: height * 0.11),
-            SegmentNumber(
-              text: minutes,
-              integerDigits: 2,
-              fractionDigits: 0,
-              height: height,
-              color: color,
-              ghostColor: ghostColor,
-              glowColor: glowColor,
-            ),
-          ],
+          children: children,
         ),
       ),
     );

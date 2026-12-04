@@ -13,12 +13,16 @@ class ChartSample {
     required this.minutes,
     required this.speedKmh,
     required this.altitudeM,
+    this.breakLine = false,
   });
 
   final double distanceKm;
   final double minutes;
   final double speedKmh;
   final double altitudeM;
+
+  /// 合并记录里新一段的起点：不与上一个采样连线。
+  final bool breakLine;
 }
 
 /// 纯数据工具：把轨迹点换算成图表采样，并计算极值。
@@ -52,7 +56,7 @@ class RideChartData {
     var accM = 0.0;
     for (var i = 0; i < points.length; i++) {
       final p = points[i];
-      if (i > 0) {
+      if (i > 0 && !p.gapBefore) {
         final prev = points[i - 1];
         final meters = haversineMeters(prev.lat, prev.lon, p.lat, p.lon);
         if (meters <= 200) accM += meters;
@@ -62,6 +66,7 @@ class RideChartData {
         minutes: p.t.difference(start).inSeconds / 60.0,
         speedKmh: p.speedKmh,
         altitudeM: p.alt,
+        breakLine: i > 0 && p.gapBefore,
       ));
     }
     return out;
@@ -304,10 +309,18 @@ class _ChartPainter extends CustomPainter {
           DashColors.blue.withValues(alpha: 0.9), 9, TextAlign.left);
     }
 
-    // 海拔灰色填充面积。
-    final area = Path()
-      ..moveTo(xOf(samples.first), top + h);
-    for (final s in samples) {
+    // 海拔灰色填充面积；合并记录的断点处分段填充。
+    final area = Path();
+    for (var i = 0; i < samples.length; i++) {
+      final s = samples[i];
+      if (i == 0 || s.breakLine) {
+        if (i > 0) {
+          area
+            ..lineTo(xOf(samples[i - 1]), top + h)
+            ..close();
+        }
+        area.moveTo(xOf(s), top + h);
+      }
       area.lineTo(xOf(s), yAlt(s.altitudeM));
     }
     area
@@ -318,10 +331,16 @@ class _ChartPainter extends CustomPainter {
       Paint()..color = DashColors.blue.withValues(alpha: 0.28),
     );
 
-    // 速度橙色折线。
-    final line = Path()..moveTo(xOf(samples.first), ySpeed(samples.first.speedKmh));
-    for (final s in samples.skip(1)) {
-      line.lineTo(xOf(s), ySpeed(s.speedKmh));
+    // 速度橙色折线，同样在断点处断开。
+    final line = Path();
+    for (var i = 0; i < samples.length; i++) {
+      final s = samples[i];
+      final point = Offset(xOf(s), ySpeed(s.speedKmh));
+      if (i == 0 || s.breakLine) {
+        line.moveTo(point.dx, point.dy);
+      } else {
+        line.lineTo(point.dx, point.dy);
+      }
     }
     canvas.drawPath(
       line,

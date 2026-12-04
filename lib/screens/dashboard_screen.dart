@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -19,6 +20,7 @@ import '../services/gps_service.dart';
 import '../theme/dashboard_theme.dart';
 import '../theme/sensor_status.dart';
 import '../widgets/app_dialogs.dart';
+import '../widgets/navigation_map_view.dart';
 import '../widgets/radial_mode_menu.dart';
 import '../widgets/ride_record_bar.dart';
 import '../widgets/needle_speedometer.dart';
@@ -33,6 +35,8 @@ class DashboardScreen extends StatefulWidget {
   const DashboardScreen({
     super.key,
     this.onOpenDevices,
+    this.navigationCue,
+    this.onOpenNavigation,
     this.onOpenHistory,
     this.onStartRide,
     this.onFinishRide,
@@ -41,6 +45,8 @@ class DashboardScreen extends StatefulWidget {
   });
 
   final bool showStartupSweep;
+  final ValueListenable<NavigationCue?>? navigationCue;
+  final VoidCallback? onOpenNavigation;
 
   /// 未连接时点「去连接」跳到设备页（由外层底部导航切换）
   final VoidCallback? onOpenDevices;
@@ -64,6 +70,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   /// 速度区当前页：0=指针表盘（默认），1=数码管数字。左右滑动切换。
   int _speedPage = 0;
+
   late final Br80Service _remote;
   Br80KeyEvent? _handledRemotePress;
   ModalRoute<dynamic>? _route;
@@ -135,6 +142,56 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
   }
 
+  Widget _buildNavigationCue(NavigationCue cue) {
+    return Material(
+      key: const ValueKey('dashboard-navigation-cue'),
+      type: MaterialType.transparency,
+      child: InkWell(
+        onTap: widget.onOpenNavigation,
+        borderRadius: BorderRadius.circular(12),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 168),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Ink(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: DashColors.card,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(cue.icon, size: 32, color: DashColors.orange),
+              ),
+              const SizedBox(width: 5),
+              Flexible(
+                child: Ink(
+                  key: const ValueKey('dashboard-navigation-label'),
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: DashColors.card,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    cue.message,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: DashColors.txt,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   void _changeSpeedPage(int direction) {
     setState(() => _speedPage = (_speedPage + direction) % 2);
   }
@@ -176,7 +233,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       deviceConnected: ble.isConnected)),
                   _buildSubTable(ble, gps, data, scale, demo,
                       deviceConnected: ble.isConnected,
-                      collapsed: _speedPage == 0),
+                      collapsed: _speedPage != 1),
                   _buildSpeedPageIndicator(scale),
                 ],
               ),
@@ -215,6 +272,21 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 fit: StackFit.expand,
                 children: [
                   SingleChildScrollView(child: content),
+                  if (widget.navigationCue case final cue?)
+                    Positioned(
+                      top: 0,
+                      left: 10,
+                      right: 10,
+                      child: ValueListenableBuilder<NavigationCue?>(
+                        valueListenable: cue,
+                        builder: (context, value, child) => value == null
+                            ? const SizedBox.shrink()
+                            : Align(
+                                alignment: Alignment.topLeft,
+                                child: _buildNavigationCue(value),
+                              ),
+                      ),
+                    ),
                   if (_modeMenuOpen)
                     Positioned.fill(
                       child: RadialModeMenu(
@@ -312,6 +384,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
             : (data.tripAvailable ? data.maxSpeed : null));
 
     final showGauge = _speedPage == 0;
+    final showNumber = _speedPage == 1;
 
     return Padding(
       // 左右留白收到最小，把宽度尽量让给放大后的表盘（FittedBox 仍会按高度兜底）。
@@ -323,7 +396,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
         onHorizontalDragStart: (_) => _speedDragDx = 0,
         onHorizontalDragUpdate: (details) => _speedDragDx += details.delta.dx,
         onHorizontalDragEnd: (_) {
-          // 手势方向与翻页方向相反；位移过小则不切换。
           if (_speedDragDx.abs() > 40) {
             _changeSpeedPage(_speedDragDx < 0 ? 1 : -1);
           }
@@ -335,7 +407,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
             // 数码管视图：位置与尺寸完全沿用旧实现，仅淡入淡出。
             AnimatedOpacity(
               key: const ValueKey('speed-number-page'),
-              opacity: showGauge ? 0 : 1,
+              opacity: showNumber ? 1 : 0,
               duration: const Duration(milliseconds: 260),
               child: Center(child: _buildSpeedNumber(speedText, useGps, s)),
             ),
@@ -369,7 +441,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 right: 2 * s,
                 top: 6 * s,
                 child: AnimatedOpacity(
-                  opacity: showGauge ? 0 : 1,
+                  opacity: showNumber ? 1 : 0,
                   duration: const Duration(milliseconds: 220),
                   child: _buildSecondaryPill(
                     secondaryValue,
@@ -386,18 +458,32 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Widget _buildSpeedPageIndicator(double s) {
-    final showGauge = _speedPage == 0;
+    final labels = ['当前为仪表盘码表', '当前为数字码表'];
     return Semantics(
-      label: showGauge ? '当前为仪表盘码表' : '当前为数字码表',
+      label: labels[_speedPage],
       child: SizedBox(
         key: const ValueKey('speed-page-indicator'),
-        height: 16 * s,
+        height: 20 * s,
         child: Row(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            _pageDot(active: showGauge, s: s),
-            SizedBox(width: 6 * s),
-            _pageDot(active: !showGauge, s: s),
+            for (var i = 0; i < labels.length; i++) ...[
+              if (i > 0) SizedBox(width: 8 * s),
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () {
+                  if (i != _speedPage) _changeSpeedPage(i - _speedPage);
+                },
+                child: Semantics(
+                  button: true,
+                  label: labels[i],
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(vertical: 4 * s),
+                    child: _pageDot(active: _speedPage == i, s: s),
+                  ),
+                ),
+              ),
+            ],
           ],
         ),
       ),

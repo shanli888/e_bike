@@ -4,7 +4,9 @@ import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 
 import '../models/ride_record.dart';
+import 'ride_notification.dart';
 import 'ride_repository.dart';
+import 'ride_tracking_channel.dart';
 
 /// 骑行记录状态
 enum RideRecordState {
@@ -25,11 +27,15 @@ class SpeedAutoPause {
     this.pauseBelowKmh = 2.5,
     this.resumeAboveKmh = 5.0,
     this.pauseAfterSamples = 3,
+    this.enabled = true,
   });
 
   final double pauseBelowKmh;
   final double resumeAboveKmh;
   final int pauseAfterSamples;
+
+  /// 测试期临时关闭：低速不再自动暂停，停车也持续记录。
+  final bool enabled;
 
   int _lowCount = 0;
   int get lowCount => _lowCount;
@@ -38,6 +44,10 @@ class SpeedAutoPause {
 
   /// 输入一帧速度（km/h），返回建议的状态；null 表示维持现状。
   RideRecordState? feed(double speedKmh) {
+    if (!enabled) {
+      _lowCount = 0;
+      return null;
+    }
     if (speedKmh >= resumeAboveKmh) {
       _lowCount = 0;
       return RideRecordState.recording;
@@ -60,6 +70,7 @@ class SpeedAutoPause {
 /// 轨迹。定位权限在服务内检查，失败通过 [status] 暴露给 UI。
 ///
 /// 暂停/继续由 GPS 速度自动判定（[SpeedAutoPause]），用户只手动开始与结束。
+/// 当前测试期已通过 `enabled: false` 临时关闭自动暂停，停车也持续记录。
 ///
 /// 指标口径（与产品文档 §4 一致）：
 /// - 距离：相邻有效点的球面距离累加，过滤 >200m 的跳点与精度 >50m 的定位。
@@ -69,14 +80,72 @@ class SpeedAutoPause {
 /// - 坡度：相邻有效点高程差 / 水平距离（百分比），EMA 平滑后展示。
 /// - 卡路里：MET 模型，骑行 MET=6.0，体重默认 70kg（预留设置）。
 class RideRecorder extends ChangeNotifier {
-  RideRecorder(this._repository, {this.defaultWeightKg = 70.0});
+  RideRecorder(
+    this._repository, {
+    this.defaultWeightKg = 70.0,
+    Stream<Position> Function()? positionStream,
+    Future<String?> Function()? locationReady,
+    DateTime Function()? now,
+    RideNotification? notification,
+    RideTrackingChannel? trackingChannel,
+  })  : _positionStream = positionStream ?? _defaultPositionStream,
+        _locationReady = locationReady ?? _defaultLocationReady,
+        _now = now ?? DateTime.now,
+        _notification = notification ?? const PlatformRideNotification(),
+        _trackingChannel = trackingChannel;
 
   final RideRepository _repository;
   final double defaultWeightKg;
   static const double _metCycling = 6.0;
 
+  /// 定位流 / 权限检查可注入，便于测试连续多段骑行。默认走真实 GPS。
+  final Stream<Position> Function() _positionStream;
+  final Future<String?> Function() _locationReady;
+  final DateTime Function() _now;
+
+  /// 状态栏通知：骑行中实时显示距离 / 时长 / 均速，退到后台也能看到状态。
+  /// 原生前台服务模式下通知由服务自己维护，这里不再重复推送。
+  final RideNotification _notification;
+
+  /// 原生前台服务通道。提供后由服务负责计时与轨迹累加，Dart 只消费状态。
+  final RideTrackingChannel? _trackingChannel;
+  bool get _useNative => _trackingChannel != null;
+  StreamSubscription<Map<String, dynamic>>? _eventSub;
+
+  /// 通知内容节流：仅在秒数或状态变化时更新，避免每个 GPS 点都跨平台调用。
+  String? _lastNotificationKey;
+
+  static Stream<Position> _defaultPositionStream() =>
+      Geolocator.getPositionStream(
+        locationSettings: AndroidSettings(
+          accuracy: LocationAccuracy.bestForNavigation,
+          distanceFilter: 1,
+          intervalDuration: const Duration(seconds: 1),
+          foregroundNotificationConfig: const ForegroundNotificationConfig(
+            notificationTitle: '骑行记录中',
+            notificationText: '正在后台记录你的骑行轨迹',
+            enableWakeLock: true,
+          ),
+        ),
+      );
+
+  /// 返回 null 表示可以开始；否则返回给界面展示的错误提示。
+  static Future<String?> _defaultLocationReady() async {
+    final serviceOn = await Geolocator.isLocationServiceEnabled();
+    if (!serviceOn) return '请先打开手机定位（GPS）';
+    var perm = await Geolocator.checkPermission();
+    if (perm == LocationPermission.denied) {
+      perm = await Geolocator.requestPermission();
+    }
+    if (perm == LocationPermission.denied ||
+        perm == LocationPermission.deniedForever) {
+      return '未授予定位权限';
+    }
+    return null;
+  }
+
   /// GPS 速度自动暂停判定器；引擎无法单测私有方法，故直接内联到定位回调。
-  final SpeedAutoPause _autoPause = SpeedAutoPause();
+  final SpeedAutoPause _autoPause = SpeedAutoPause(enabled: false);
 
   @override
   void notifyListeners() {
@@ -139,89 +208,178 @@ class RideRecorder extends ChangeNotifier {
       .round()
       .toDouble();
 
-  /// 开始新骑行；若已在记录中则忽略。返回是否成功启动定位。
-  Future<bool> start() async {
-    if (_state != RideRecordState.idle) return false;
+  /// 状态栏通知文案：标题显示状态，正文显示距离 · 时长 · 均速。
+  void _syncNotification({bool force = false}) {
+    if (!isActive) return;
+    final title = _state == RideRecordState.paused ? '骑行已暂停' : '骑行记录中';
+    final seconds = _moving.inSeconds;
+    final text = '${_distanceKm.toStringAsFixed(2)} km · '
+        '${_formatClock(seconds)} · 均速 ${avgSpeedKmh.toStringAsFixed(1)} km/h';
+    final key = '$title|$text';
+    if (!force && key == _lastNotificationKey) return;
+    _lastNotificationKey = key;
+    // 通知更新是尽力而为，不能让失败影响记录主流程。
+    _notification.show(title, text).catchError((Object _) {});
+  }
 
-    // 权限与服务检查
-    final serviceOn = await Geolocator.isLocationServiceEnabled();
-    if (!serviceOn) {
-      _status = '请先打开手机定位（GPS）';
-      notifyListeners();
-      return false;
+  /// 与 RideSession.durationLabel 一致的时长展示（mm:ss / h:mm:ss）。
+  static String _formatClock(int seconds) {
+    final h = seconds ~/ 3600;
+    final m = (seconds % 3600) ~/ 60;
+    final s = seconds % 60;
+    String two(int v) => v.toString().padLeft(2, '0');
+    return h > 0 ? '$h:${two(m)}:${two(s)}' : '${two(m)}:${two(s)}';
+  }
+
+  Future<void> _hideNotification() async {
+    _lastNotificationKey = null;
+    try {
+      await _notification.hide();
+    } catch (_) {
+      // 忽略：通知移除失败不应影响落库。
     }
-    var perm = await Geolocator.checkPermission();
-    if (perm == LocationPermission.denied) {
-      perm = await Geolocator.requestPermission();
+  }
+
+  /// App 启动时清理上次进程遗留的通知（若曾被系统杀掉）。
+  Future<void> clearStaleNotification() => _hideNotification();
+
+  /// 开始新骑行；若已在记录中则忽略。返回是否成功启动定位 / 后台服务。
+  Future<bool> start() async {
+    if (!isIdle || _starting) return false;
+    _starting = true;
+    try {
+      return await _startRecording();
+    } finally {
+      _starting = false;
     }
-    if (perm == LocationPermission.denied ||
-        perm == LocationPermission.deniedForever) {
-      _status = '未授予定位权限';
+  }
+
+  bool _starting = false;
+
+  Future<bool> _startRecording() async {
+
+    // 权限与服务检查（原生服务同样需要定位权限）
+    final problem = await _locationReady();
+    if (problem != null) {
+      _status = problem;
       notifyListeners();
       return false;
     }
 
     // 重置本次数据
-    _startTime = DateTime.now();
-    _endTime = null;
-    _lastTick = null;
-    _moving = Duration.zero;
-    _distanceKm = 0;
-    _maxSpeedKmh = 0;
-    _ascentM = 0;
-    _descentM = 0;
-    _slopePercent = null;
-    _autoPause.reset();
-    _points.clear();
-    _last = null;
+    _resetData();
+    _startTime = _now();
     _state = RideRecordState.recording;
     _status = '正在等待定位…';
     notifyListeners();
 
-    final settings = AndroidSettings(
-      accuracy: LocationAccuracy.bestForNavigation,
-      distanceFilter: 1,
-      intervalDuration: const Duration(seconds: 1),
-      foregroundNotificationConfig: const ForegroundNotificationConfig(
-        notificationTitle: '骑行记录中',
-        notificationText: '正在后台记录你的骑行轨迹',
-        enableWakeLock: true,
-      ),
-    );
+    if (_useNative) {
+      final ok = await _trackingChannel!.start();
+      if (!ok) {
+        _state = RideRecordState.idle;
+        _status = '启动后台记录服务失败';
+        notifyListeners();
+        return false;
+      }
+      await _eventSub?.cancel();
+      _eventSub = _trackingChannel!.events.listen(_onNativeState);
+      return true;
+    }
 
     await _sub?.cancel();
-    _sub = Geolocator.getPositionStream(locationSettings: settings).listen(
+    _sub = _positionStream().listen(
       _onPosition,
       onError: (Object e) {
         _status = '定位异常：$e';
+        _syncNotification(force: true);
         notifyListeners();
       },
     );
+    _syncNotification(force: true);
     return true;
   }
 
   void pause() {
     if (_state != RideRecordState.recording) return;
+    if (_useNative) {
+      unawaited(_trackingChannel!.pause());
+      return; // 状态由服务事件回推
+    }
     _state = RideRecordState.paused;
     _lastTick = null;
     _status = '已暂停';
+    _syncNotification(force: true);
     notifyListeners();
   }
 
   void resume() {
     if (_state != RideRecordState.paused) return;
+    if (_useNative) {
+      unawaited(_trackingChannel!.resume());
+      return;
+    }
     _state = RideRecordState.recording;
     _lastTick = null;
     _status = '正在记录…';
+    _syncNotification(force: true);
     notifyListeners();
   }
 
-  /// 结束并落库，返回保存的骑行（失败返回 null）。
+  /// 进程被划掉后重新打开 App 时调用：若存在未结束的骑行快照，
+  /// 让后台服务从快照恢复并继续采集。返回是否成功恢复。
+  ///
+  /// 恢复后的状态/指标全部由服务事件推送，Dart 侧不做本地重建，
+  /// 保证两端口径一致；用户手动开始的新骑行不受影响。
+  Future<bool> restorePendingRide() async {
+    if (!_useNative || isActive) return false;
+    if (!await _trackingChannel!.hasPendingRide()) return false;
+    final ok = await _trackingChannel!.restore();
+    if (!ok) return false;
+    await _eventSub?.cancel();
+    _eventSub = _trackingChannel!.events.listen(_onNativeState);
+    return true;
+  }
+
+  /// 接收原生前台服务推送的状态快照。
+  ///
+  /// 原生模式下时长与距离由服务累加，即使 Dart isolate 被冻结也不会丢；
+  /// 这里只做 UI 同步，通知由服务自己维护，避免重复。
+  void _onNativeState(Map<String, dynamic> event) {
+    final serviceState = event['state'] as String?;
+    if (serviceState == 'idle') return; // 结束由 finish() 统一处理
+    if (serviceState == 'paused') {
+      _state = RideRecordState.paused;
+    } else if (serviceState == 'recording') {
+      _state = RideRecordState.recording;
+    }
+
+    _moving = Duration(
+        milliseconds: (event['elapsedMs'] as num?)?.toInt() ?? _moving.inMilliseconds);
+    _distanceKm = (event['distanceKm'] as num?)?.toDouble() ?? _distanceKm;
+    _maxSpeedKmh = (event['maxSpeedKmh'] as num?)?.toDouble() ?? _maxSpeedKmh;
+    _ascentM = (event['ascentM'] as num?)?.toDouble() ?? _ascentM;
+    _descentM = (event['descentM'] as num?)?.toDouble() ?? _descentM;
+    final status = event['status'] as String?;
+    if (status != null) _status = status;
+    notifyListeners();
+  }
+
+  /// 结束并落库，返回保存的骑行（里程不足或失败返回 null，不足时不落库）。
   Future<RideSession?> finish() async {
     if (!isActive) return null;
+    await _eventSub?.cancel();
+    _eventSub = null;
     await _sub?.cancel();
     _sub = null;
-    _endTime = DateTime.now();
+
+    Map<String, dynamic>? nativeData;
+    if (_useNative) {
+      nativeData = await _trackingChannel!.finish();
+    } else {
+      await _hideNotification();
+    }
+    _endTime = _now();
+    if (nativeData != null) _applyNativeResult(nativeData);
 
     final start = _startTime ?? _endTime!;
     final end = _endTime!;
@@ -239,25 +397,44 @@ class RideRecorder extends ChangeNotifier {
       name: _autoName(start),
       points: List<RidePoint>.from(_points),
     );
+    if (!session.isWorthRecording) {
+      _resetToIdle();
+      // 明确告诉用户差在哪，避免误以为「骑了却没记录」。
+      _status = '骑行未保存：${session.distanceKm.toStringAsFixed(2)} km / '
+          '${session.durationLabel}（需 ≥1 km）';
+      notifyListeners();
+      return null;
+    }
     try {
       await _repository.save(session);
-      _status = '已保存';
     } catch (e) {
+      _resetToIdle();
       _status = '保存失败：$e';
+      notifyListeners();
+      return null;
     }
     _resetToIdle();
+    _status = '已保存';
+    notifyListeners();
     return session;
   }
 
   /// 放弃本次骑行（不落库）
   Future<void> discard() async {
+    await _eventSub?.cancel();
+    _eventSub = null;
     await _sub?.cancel();
     _sub = null;
+    if (_useNative) {
+      await _trackingChannel!.discard();
+    } else {
+      await _hideNotification();
+    }
     _resetToIdle();
   }
 
-  void _resetToIdle() {
-    _state = RideRecordState.idle;
+  /// 清空本次数据但保留状态（start 复用）
+  void _resetData() {
     _startTime = null;
     _endTime = null;
     _lastTick = null;
@@ -270,8 +447,51 @@ class RideRecorder extends ChangeNotifier {
     _autoPause.reset();
     _points.clear();
     _last = null;
+    _lastNotificationKey = null;
+  }
+
+  void _resetToIdle() {
+    _state = RideRecordState.idle;
+    _resetData();
     _status = '未开始';
     notifyListeners();
+  }
+
+  /// 用原生服务返回的完整数据覆盖本次指标与轨迹点。
+  void _applyNativeResult(Map<String, dynamic> data) {
+    final startTimeMs = (data['startTimeMs'] as num?)?.toInt();
+    if (startTimeMs != null) {
+      _startTime = DateTime.fromMillisecondsSinceEpoch(startTimeMs);
+    }
+    final endTimeMs = (data['endTimeMs'] as num?)?.toInt();
+    if (endTimeMs != null) {
+      _endTime = DateTime.fromMillisecondsSinceEpoch(endTimeMs);
+    }
+    _moving = Duration(
+      milliseconds:
+          (data['elapsedMs'] as num?)?.toInt() ?? _moving.inMilliseconds,
+    );
+    _distanceKm = (data['distanceKm'] as num?)?.toDouble() ?? _distanceKm;
+    _maxSpeedKmh = (data['maxSpeedKmh'] as num?)?.toDouble() ?? _maxSpeedKmh;
+    _ascentM = (data['ascentM'] as num?)?.toDouble() ?? _ascentM;
+    _descentM = (data['descentM'] as num?)?.toDouble() ?? _descentM;
+
+    final rawPoints = data['points'] as List<dynamic>?;
+    if (rawPoints != null) {
+      _points.clear();
+      for (final raw in rawPoints) {
+        if (raw is! Map) continue;
+        final p = Map<String, dynamic>.from(raw);
+        _points.add(RidePoint(
+          lat: (p['lat'] as num?)?.toDouble() ?? 0,
+          lon: (p['lon'] as num?)?.toDouble() ?? 0,
+          alt: (p['alt'] as num?)?.toDouble() ?? 0,
+          t: DateTime.fromMillisecondsSinceEpoch((p['t'] as num?)?.toInt() ?? 0),
+          speedKmh: (p['speedKmh'] as num?)?.toDouble() ?? 0,
+          accuracy: (p['accuracy'] as num?)?.toDouble() ?? 0,
+        ));
+      }
+    }
   }
 
   String _autoName(DateTime t) {
@@ -291,11 +511,11 @@ class RideRecorder extends ChangeNotifier {
       return;
     }
 
-    final now = DateTime.now();
+    final now = _now();
     final speedKmh = p.speed > 0 ? p.speed * 3.6 : 0.0;
 
     // ① GPS 速度自动暂停/继续：带迟滞，红灯短暂停车不会立刻打断，
-    //    重新起步达阈值即自动续记。用户只需手动开始与结束。
+    //    重新起步达阈值即自动续记。当前测试期已关闭，停车也持续记录。
     final auto = _autoPause.feed(speedKmh);
     if (auto == RideRecordState.paused && _state == RideRecordState.recording) {
       _state = RideRecordState.paused;
@@ -334,9 +554,10 @@ class RideRecorder extends ChangeNotifier {
     }
 
     if (_state == RideRecordState.recording) {
-      // 移动时长：有速度才累计，且过滤挂起后的大间隔
+      // 移动时长：有速度才累计。原来只认 <10s 的采样间隔，GPS 采样一慢
+      // （真机常见 10~13s）整段时长会被漏掉，放宽到 60s 与后台挂起区分。
       final dt = _lastTick == null ? Duration.zero : now.difference(_lastTick!);
-      if (dt > Duration.zero && dt < const Duration(seconds: 10)) {
+      if (dt > Duration.zero && dt < const Duration(seconds: 60)) {
         if (speedKmh > 0.5) _moving += dt;
       }
       _lastTick = now;
@@ -369,6 +590,7 @@ class RideRecorder extends ChangeNotifier {
     _status = _state == RideRecordState.recording
         ? '正在记录（精度 ${p.accuracy.toStringAsFixed(0)} m）'
         : '低速自动暂停（精度 ${p.accuracy.toStringAsFixed(0)} m）';
+    _syncNotification();
     notifyListeners();
   }
 
@@ -383,7 +605,7 @@ class RideRecorder extends ChangeNotifier {
     );
     // 至少移动 3m 才记一个点，控制文件大小；停顿超过 10s 强制记点保留停靠信息
     if (meters >= 3) return true;
-    final gap = DateTime.now().difference(
+    final gap = _now().difference(
         _points.isEmpty ? prev.timestamp : _points.last.t);
     return gap > const Duration(seconds: 10);
   }
@@ -391,6 +613,7 @@ class RideRecorder extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _eventSub?.cancel();
     _sub?.cancel();
     super.dispose();
   }

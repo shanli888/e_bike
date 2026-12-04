@@ -21,7 +21,9 @@ dependencies:
   path_provider: ^2.1.3
   flutter_map: 8.2.2
   latlong2: 0.9.1
+  flutter_tencent_map: ^1.0.0
   url_launcher: 6.3.0
+  xml: 7.0.1
 
 dev_dependencies:
   flutter_test:
@@ -30,6 +32,11 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+
+  assets:
+    # 轨迹起终点标记：绿环=起点、红实心=终点，替代 SDK 默认的大水滴。
+    - assets/markers/ride_start.png
+    - assets/markers/ride_end.png
 
   fonts:
     # DSEG7（keshikan，SIL OFL 1.1，可商用），从设计原型内嵌的 woff2 转为 TTF。

@@ -2,11 +2,14 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+import 'package:flutter_tencent_map/flutter_tencent_map.dart';
 import 'package:provider/provider.dart';
 
+import 'models/ride_record.dart';
 import 'screens/dashboard_screen.dart';
 import 'screens/device_screen.dart';
 import 'screens/ride_history_screen.dart';
+import 'screens/ride_navigation_screen.dart';
 import 'screens/settings_screen.dart';
 import 'models/demo_ride_data.dart';
 import 'services/assist_remote_scheduler.dart';
@@ -19,8 +22,10 @@ import 'services/gps_service.dart';
 import 'services/ride_recorder.dart';
 import 'services/ride_repository.dart';
 import 'services/ride_time_service.dart';
+import 'services/ride_tracking_channel.dart';
 import 'services/screen_wake_lock.dart';
 import 'theme/dashboard_theme.dart';
+import 'widgets/navigation_map_view.dart';
 import 'widgets/app_dialogs.dart';
 import 'widgets/display_settings_sheet.dart';
 import 'widgets/recording_indicator.dart';
@@ -42,6 +47,10 @@ class _WakeLockLifecycleObserver extends WidgetsBindingObserver {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  // 腾讯地图 SDK：国内应用必须先过隐私合规接口再启动。
+  await TencentMapInitializer.setAgreePrivacy(true);
+  await TencentMapInitializer.start();
 
   final bleService = BleService();
   bleService.init();
@@ -73,9 +82,14 @@ Future<void> main() async {
   final gpsService = GpsService();
   gpsService.load();
 
-  // 骑行记录：本地文件仓库 + 记录状态机 + 显示形态设置
+  // 骑行记录：本地文件仓库 + 记录状态机 + 原生后台服务通道
   final rideRepository = RideRepository();
-  final rideRecorder = RideRecorder(rideRepository);
+  final rideRecorder = RideRecorder(
+    rideRepository,
+    trackingChannel: const PlatformRideTrackingChannel(),
+  );
+  // 进程曾被系统回收时，状态栏通知可能残留，启动时清理一次。
+  unawaited(rideRecorder.clearStaleNotification());
   final displayMode = DisplayModeSettings();
   await displayMode.load();
 
@@ -112,6 +126,8 @@ Future<void> main() async {
               ctx.read<GpsService>(),
               // 点「开始骑行」后计时器即走字，与红点指示同步；暂停停走、结束归零。
               recordState: () => recorder.state,
+              // 时长取后台服务累附加值，退到后台仍持续走字。
+              recorderElapsed: () => recorder.elapsed,
             );
           },
         ),
@@ -119,6 +135,15 @@ Future<void> main() async {
       child: const BikeComputerApp(),
     ),
   );
+
+  // 进程被划掉后重开：恢复未结束的骑行（等首帧挂好再提示，避免 toast 丢失）。
+  WidgetsBinding.instance.addPostFrameCallback((_) async {
+    final restored = await rideRecorder.restorePendingRide();
+    if (restored) {
+      showGlobalToast('已恢复上次未结束的骑行，继续记录',
+          duration: const Duration(seconds: 4));
+    }
+  });
 }
 
 class BikeComputerApp extends StatelessWidget {
@@ -162,7 +187,9 @@ class BikeComputerApp extends StatelessWidget {
   }
 }
 
-/// 三个页面用底部导航切换，把顶部空间留给内容
+enum _MainTab { dashboard, navigation, devices, settings }
+
+/// 通过底部导航切换顶级页面。
 class MainScreen extends StatefulWidget {
   const MainScreen({super.key});
 
@@ -171,8 +198,10 @@ class MainScreen extends StatefulWidget {
 }
 
 class _MainScreenState extends State<MainScreen> {
-  int _index = 0;
+  _MainTab _tab = _MainTab.dashboard;
   bool _showStartupSweep = true;
+  RideSession? _trackToNavigate;
+  final _navigationCue = ValueNotifier<NavigationCue?>(null);
 
   /// 状态栏骑行时间数码管的数字高度：比首页那一行小一号，与状态栏字号相称。
   static const double _appBarSegmentHeight = 18.0;
@@ -192,6 +221,7 @@ class _MainScreenState extends State<MainScreen> {
   @override
   void dispose() {
     _ble?.removeListener(_onBleChanged);
+    _navigationCue.dispose();
     super.dispose();
   }
 
@@ -230,33 +260,56 @@ class _MainScreenState extends State<MainScreen> {
         icon: Icons.bluetooth_disabled,
         color: Colors.red,
         primaryLabel: '去设备页',
-        onPrimary: () => _goTo(1),
+        onPrimary: () => _goTo(_MainTab.devices),
       );
       _dialogShowing = false;
     });
   }
 
-  void _goTo(int index) {
-    if (index == _index) return;
+  void _goTo(_MainTab tab) {
+    if (tab == _tab) return;
     setState(() {
-      if (_index == 0) _showStartupSweep = false;
-      _index = index;
+      if (_tab == _MainTab.dashboard) _showStartupSweep = false;
+      _tab = tab;
     });
   }
 
   /// 打开骑行历史（作为独立页面 pushed，不占用底部导航）
-  void _openHistory() {
+  Future<void> _openHistory() async {
     final repo = context.read<RideRepository>();
-    Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => RideHistoryScreen(repository: repo)),
+    final selected = await Navigator.of(context).push<RideSession>(
+      MaterialPageRoute(
+        builder: (_) =>
+            RideHistoryScreen(repository: repo, enableNavigation: true),
+      ),
     );
+    if (!mounted || selected == null) return;
+    setState(() {
+      if (_tab == _MainTab.dashboard) _showStartupSweep = false;
+      _tab = _MainTab.navigation;
+      _trackToNavigate = selected;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && identical(_trackToNavigate, selected)) {
+        setState(() => _trackToNavigate = null);
+      }
+    });
   }
 
   /// 结束骑行：落库后弹汇总层，可从汇总直接进入历史。
   Future<void> _finishRide() async {
     final recorder = context.read<RideRecorder>();
     final ride = await recorder.finish();
-    if (ride == null || !mounted) return;
+    if (!mounted) return;
+    if (ride == null) {
+      // 里程不足 / 保存失败都不落库，给出明确提示而不是静默什么都不发生。
+      final status = recorder.status;
+      if (status.startsWith('骑行未保存') || status.startsWith('保存失败')) {
+        showGlobalToast(status, error: true,
+            duration: const Duration(seconds: 4));
+      }
+      return;
+    }
     await showRideSummary(
       context,
       ride: ride,
@@ -272,8 +325,13 @@ class _MainScreenState extends State<MainScreen> {
   Future<void> _startRide() async {
     final ok = await context.read<RideRecorder>().start();
     if (!mounted) return;
-    final status = context.read<RideRecorder>().status;
-    if (!ok) showGlobalToast(status, error: true);
+    if (ok) {
+      // 每段骑行都从零计程：否则首页副表的 km（gps.tripKm）会累计上一段，
+      // 让人误以为本次里程已达标，而实际记录器判定不足门槛被丢弃。
+      context.read<GpsService>().resetTrip();
+    } else {
+      showGlobalToast(context.read<RideRecorder>().status, error: true);
+    }
   }
 
   /// 规格 §2.2：单行标题栏，左侧「连接状态」，右侧「骑行时间／设置」。
@@ -363,15 +421,25 @@ class _MainScreenState extends State<MainScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final showingNavigation = _tab == _MainTab.navigation;
     return Scaffold(
       appBar: AppBar(
         automaticallyImplyLeading: false,
-        title: Consumer2<BleService, DemoModeSettings>(
-            builder: (context, ble, demoSettings, _) {
-          final demo = demoSettings.isActive(ble.isConnected);
-          return _buildAppBarTitle(ble, demo: demo);
-        }),
+        title: showingNavigation
+            ? const Text('骑行导航')
+            : Consumer2<BleService, DemoModeSettings>(
+                builder: (context, ble, demoSettings, _) {
+                  final demo = demoSettings.isActive(ble.isConnected);
+                  return _buildAppBarTitle(ble, demo: demo);
+                },
+              ),
         actions: [
+          if (showingNavigation)
+            IconButton(
+              tooltip: '骑行历史与 GPX 路书',
+              onPressed: _openHistory,
+              icon: const Icon(Icons.history),
+            ),
           Consumer2<BleService, DemoModeSettings>(
             builder: (context, ble, demoSettings, _) {
               final demo = demoSettings.isActive(ble.isConnected);
@@ -395,20 +463,38 @@ class _MainScreenState extends State<MainScreen> {
           ),
         ],
       ),
-      body: switch (_index) {
-        0 => DashboardScreen(
-            onOpenDevices: () => _goTo(1),
-            onOpenHistory: _openHistory,
-            onStartRide: _startRide,
-            onFinishRide: _finishRide,
-            showStartupSweep: _showStartupSweep,
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          Offstage(
+            offstage: !showingNavigation,
+            child: RideNavigationScreen(
+              active: showingNavigation,
+              onStartRide: _startRide,
+              onCueChanged: (cue) => _navigationCue.value = cue,
+              trackToNavigate: _trackToNavigate,
+            ),
           ),
-        1 => const DeviceScreen(),
-        _ => const SettingsScreen(),
-      },
+          if (!showingNavigation)
+            switch (_tab) {
+              _MainTab.dashboard => DashboardScreen(
+                  onOpenDevices: () => _goTo(_MainTab.devices),
+                  navigationCue: _navigationCue,
+                  onOpenNavigation: () => _goTo(_MainTab.navigation),
+                  onOpenHistory: _openHistory,
+                  onStartRide: _startRide,
+                  onFinishRide: _finishRide,
+                  showStartupSweep: _showStartupSweep,
+                ),
+              _MainTab.devices => const DeviceScreen(),
+              _MainTab.settings => const SettingsScreen(),
+              _MainTab.navigation => const SizedBox.shrink(),
+            },
+        ],
+      ),
       bottomNavigationBar: NavigationBar(
-        selectedIndex: _index,
-        onDestinationSelected: _goTo,
+        selectedIndex: _tab.index,
+        onDestinationSelected: (index) => _goTo(_MainTab.values[index]),
         height: 66,
         backgroundColor: DashColors.nav,
         indicatorColor: DashColors.orange.withValues(alpha: 0.17),
@@ -423,6 +509,11 @@ class _MainScreenState extends State<MainScreen> {
             icon: Icon(Icons.speed_outlined, color: DashColors.muted, size: 21),
             selectedIcon: Icon(Icons.speed, color: DashColors.orange, size: 21),
             label: '码表',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.navigation_outlined, color: DashColors.muted, size: 21),
+            selectedIcon: Icon(Icons.navigation, color: DashColors.orange, size: 21),
+            label: '导航',
           ),
           NavigationDestination(
             icon: Icon(Icons.bluetooth_outlined,

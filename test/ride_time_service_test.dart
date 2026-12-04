@@ -38,25 +38,25 @@ void main() {
     s.tick(base);
     speed = 18.2;
     _advance(s, base, 0, 65);
-    expect(s.display, '00:01');
+    expect(s.display, '01:04');
     expect(s.running, isTrue);
 
     speed = 0;
     _advance(s, base, 65, 65);
-    expect(s.display, '00:01');
+    expect(s.display, '01:04');
     expect(s.running, isFalse);
 
     speed = 20;
     _advance(s, base, 130, 65);
-    expect(s.display, '00:02');
+    expect(s.display, '02:09');
     s.dispose();
   });
 
-  test('格式为 HH:MM，小时按累计值显示', () {
+  test('格式为 mm:ss，超过 1 小时显示 h:mm:ss', () {
     final s = _service(connected: () => true, speed: () => 25);
     s.tick(base);
-    _advance(s, base, 0, 3725); // 约 1 小时 2 分
-    expect(s.display, '01:02');
+    _advance(s, base, 0, 3725); // 约 1 小时 2 分 5 秒
+    expect(s.display, '1:02:04');
     s.dispose();
   });
 
@@ -65,14 +65,14 @@ void main() {
     final s = _service(connected: () => connected, speed: () => 15);
     s.tick(base);
     _advance(s, base, 0, 65);
-    expect(s.display, '00:01');
+    expect(s.display, '01:05');
 
     connected = true;
-    _advance(s, base, 65, 3); // false → true 触发新的一次骑行
-    expect(s.display, '00:00');
+    _advance(s, base, 65, 3); // false → true 触发新的一次骑行，随后 2 秒继续累计
+    expect(s.display, '00:02');
 
     _advance(s, base, 68, 65);
-    expect(s.display, '00:01');
+    expect(s.display, '01:07');
     s.dispose();
   });
 
@@ -80,10 +80,10 @@ void main() {
     final s = _service(connected: () => false, speed: () => 20);
     s.tick(base);
     _advance(s, base, 0, 65);
-    expect(s.display, '00:01');
+    expect(s.display, '01:05');
 
     s.tick(base.add(const Duration(minutes: 5)));
-    expect(s.display, '00:01');
+    expect(s.display, '01:05');
     expect(s.running, isFalse);
     s.dispose();
   });
@@ -92,7 +92,7 @@ void main() {
     final s = _service(connected: () => false, speed: () => 12);
     s.tick(base);
     _advance(s, base, 0, 130);
-    expect(s.display, '00:02');
+    expect(s.display, '02:10');
     s.reset();
     expect(s.display, '00:00');
     expect(s.running, isFalse);
@@ -103,7 +103,7 @@ void main() {
     final s = RideTimeService.fromServices(BleService(), _GpsPrimary());
     s.tick(base);
     _advance(s, base, 0, 65);
-    expect(s.display, '00:01');
+    expect(s.display, '01:05');
     s.dispose();
   });
 

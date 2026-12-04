@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/map_point.dart';
+
 /// 速度来源
 enum SpeedSource {
   bluetooth('蓝牙'),
@@ -18,6 +20,8 @@ enum SpeedSource {
 /// GPS 测速：用手机定位算速度、里程和极速
 ///
 /// 显示对比时可同时启用 GPS；关闭对比且主来源为蓝牙时停止定位。
+/// 地图导航页激活时通过 [setMapWatching] 复用同一条定位流取当前位置与轨迹，
+/// 不会额外开第二条定位订阅。
 class GpsService extends ChangeNotifier {
   @override
   void notifyListeners() {
@@ -29,7 +33,44 @@ class GpsService extends ChangeNotifier {
 
   bool _comparisonEnabled = false;
   bool get comparisonEnabled => _comparisonEnabled;
-  bool get gpsRequested => _source == SpeedSource.gps || _comparisonEnabled;
+
+  /// 地图导航页是否正在观察定位。为 true 时即使主来源是蓝牙也保持定位流，
+  /// 以便画当前位置与轨迹；复用同一条订阅，不额外开流。
+  bool _mapWatching = false;
+  bool get mapWatching => _mapWatching;
+
+  bool get gpsRequested =>
+      _source == SpeedSource.gps || _comparisonEnabled || _mapWatching;
+
+  /// 当前定位点（地图导航页的「我的位置」）。
+  Position? get lastPosition => _last;
+
+  /// 地图导航页的轻量轨迹（最近若干个定位点， oldest → newest）。
+  /// 只保留有限点数，避免长时间骑行内存无限增长；仅用于地图页展示，
+  /// 完整轨迹仍由 RideRecorder 落库。
+  static const int mapTrailLimit = 600;
+  final List<MapPoint> _mapTrail = <MapPoint>[];
+  List<MapPoint> get mapTrail => List.unmodifiable(_mapTrail);
+
+  /// 地图导航页激活/退出时调用。激活时请求定位（必要时申请权限），
+  /// 退出时若没有其它需求（GPS 主来源/对比）则停掉定位。
+  Future<bool> setMapWatching(bool active) async {
+    if (_mapWatching == active) return true;
+    _mapWatching = active;
+    if (_disposed) return false;
+    bool ok = true;
+    if (active) {
+      ok = await _ensureGps();
+    } else {
+      _mapTrail.clear();
+      if (!(_source == SpeedSource.gps || _comparisonEnabled)) {
+        await _stopGps();
+      }
+    }
+    if (!_disposed) notifyListeners();
+    return ok;
+  }
+
   bool _disposed = false;
   int _startGeneration = 0;
   Future<bool>? _starting;
@@ -275,6 +316,20 @@ class GpsService extends ChangeNotifier {
 
     _last = position;
     _lastTime = now;
+
+    // 地图导航轨迹：相邻点位移 ≥3m 才记，避免静止抖动刷屏；超出上限丢最旧点。
+    if (_mapWatching) {
+      final last = _mapTrail.isEmpty ? null : _mapTrail.last;
+      final farEnough = last == null ||
+          distanceMeters(last.lat, last.lon, position.latitude, position.longitude) >= 3;
+      if (farEnough) {
+        _mapTrail.add(MapPoint(position.latitude, position.longitude, now));
+        if (_mapTrail.length > mapTrailLimit) {
+          _mapTrail.removeRange(0, _mapTrail.length - mapTrailLimit);
+        }
+      }
+    }
+
     _status = '定位中（精度 ${position.accuracy.toStringAsFixed(0)} m）';
     notifyListeners();
   }

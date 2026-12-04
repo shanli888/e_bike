@@ -1,35 +1,119 @@
-import 'dart:async';
-import 'dart:typed_data';
+import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:bike_computer/models/ride_record.dart';
 import 'package:bike_computer/screens/ride_history_screen.dart';
+import 'package:bike_computer/services/gpx_file_picker.dart';
+import 'package:bike_computer/services/coordinate_transform.dart';
 import 'package:bike_computer/services/ride_repository.dart';
 import 'package:bike_computer/theme/dashboard_theme.dart';
 import 'package:bike_computer/widgets/speed_elevation_chart.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_tencent_map/flutter_tencent_map.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+/// 记录传给原生地图的参数，并渲染成普通 widget 避免创建 PlatformView。
+class _MapCall {
+  _MapCall({
+    required this.camera,
+    required this.polylines,
+    required this.markers,
+  });
+
+  final CameraPosition camera;
+  final Set<Polyline> polylines;
+  final Set<Marker> markers;
+}
+
+final List<_MapCall> _mapCalls = <_MapCall>[];
+
+Widget _stubMapBuilder({
+  Key? key,
+  required CameraPosition initialCameraPosition,
+  required TencentMapApiKey apiKey,
+  required Set<Polyline> polylines,
+  required Set<Marker> markers,
+}) {
+  _mapCalls.add(_MapCall(
+    camera: initialCameraPosition,
+    polylines: polylines,
+    markers: markers,
+  ));
+  return SizedBox.expand(key: key);
+}
 
 /// 纯内存仓库，避免测试里的文件 IO（那会让 pump 卡住）。
 class _FakeRepo extends RideRepository {
-  _FakeRepo(this.ride);
+  _FakeRepo(RideSession ride, {List<RideSession>? rides})
+      : ride = ride,
+        rides = rides ?? [ride];
 
   final RideSession ride;
-  bool deleted = false;
+  final List<RideSession> rides;
+  final Set<String> deletedIds = <String>{};
+  bool get deleted => deletedIds.isNotEmpty;
+
+  List<RideSession> get visible =>
+      rides.where((r) => !deletedIds.contains(r.id)).toList();
 
   @override
-  Future<List<RideSession>> listAll() async => deleted ? [] : [ride];
+  Future<List<RideSession>> listAll() async => visible;
 
   @override
-  Future<({int count, double distanceKm, double ascentM})> totals() async => (
-        count: deleted ? 0 : 1,
-        distanceKm: deleted ? 0.0 : ride.distanceKm,
-        ascentM: deleted ? 0.0 : ride.ascentM,
-      );
+  Future<({int count, double distanceKm, double ascentM})> totals() async {
+    final items = visible;
+    return (
+      count: items.length,
+      distanceKm: items.fold(0.0, (sum, r) => sum + r.distanceKm),
+      ascentM: items.fold(0.0, (sum, r) => sum + r.ascentM),
+    );
+  }
 
   @override
   Future<void> delete(String id) async {
-    if (id == ride.id) deleted = true;
+    deletedIds.add(id);
   }
+
+  @override
+  Future<File> save(RideSession session) async {
+    saved.add(session);
+    rides.add(session);
+    return File('unused.json');
+  }
+
+  final List<RideSession> saved = [];
+}
+
+class _FakePicker implements GpxFilePicker {
+  _FakePicker({this.picked});
+
+  final GpxPickedFile? picked;
+  String? savedName;
+  String? savedContent;
+
+  @override
+  Future<GpxPickedFile?> pickGpx() async => picked;
+
+  @override
+  Future<bool> saveGpx(String suggestedName, String content) async {
+    savedName = suggestedName;
+    savedContent = content;
+    return true;
+  }
+}
+
+/// 12 个点、约 1.1km 的有效 GPX，供导入 UI 测试使用。
+String _validGpx() {
+  final points = List.generate(
+    12,
+    (i) =>
+        '<trkpt lat="${(31.23 + i * 0.0009).toStringAsFixed(6)}" lon="121.47">'
+        '<ele>10</ele>'
+        '<time>2026-11-25T08:00:${(i * 6).toString().padLeft(2, '0')}Z</time>'
+        '</trkpt>',
+  ).join();
+  return '<gpx version="1.1" creator="test"><trk><name>导入的骑行</name>'
+      '<trkseg>$points</trkseg></trk></gpx>';
 }
 
 RideSession _ride() => RideSession(
@@ -59,7 +143,96 @@ RideSession _ride() => RideSession(
       ],
     );
 
+RideSession _secondRide() => RideSession(
+      id: 'r2',
+      startTime: DateTime(2026, 11, 22, 8, 0),
+      endTime: DateTime(2026, 11, 22, 9, 0),
+      movingSeconds: 1200,
+      distanceKm: 5.4,
+      avgSpeedKmh: 16.2,
+      maxSpeedKmh: 30,
+      ascentM: 60,
+      descentM: 58,
+      calories: 180,
+      name: '晨骑',
+      points: [
+        RidePoint(
+            lat: 31.3,
+            lon: 121.5,
+            alt: 5,
+            t: DateTime(2026, 11, 22, 8, 0)),
+        RidePoint(
+            lat: 31.31,
+            lon: 121.51,
+            alt: 15,
+            t: DateTime(2026, 11, 22, 8, 10),
+            speedKmh: 16),
+      ],
+    );
+
 void main() {
+  testWidgets('历史骑行详情返回选中的导航轨迹', (tester) async {
+    final ride = _ride();
+    RideSession? selected;
+    await tester.pumpWidget(MaterialApp(
+      home: Builder(builder: (context) => Scaffold(
+        body: TextButton(
+          child: const Text('打开历史'),
+          onPressed: () async {
+            selected = await Navigator.of(context).push<RideSession>(
+              MaterialPageRoute(
+                builder: (_) => RideHistoryScreen(
+                  repository: _FakeRepo(ride),
+                  enableNavigation: true,
+                ),
+              ),
+            );
+          },
+        ),
+      )),
+    ));
+    await tester.tap(find.text('打开历史'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('ride-card-r1')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('navigate-track-button')));
+    await tester.pumpAndSettle();
+    expect(selected, same(ride));
+    expect(find.text('打开历史'), findsOneWidget);
+  });
+
+  testWidgets('短 GPX 可直接导航且无需写入骑行历史', (tester) async {
+    final repo = _FakeRepo(_ride());
+    final picker = _FakePicker(picked: const GpxPickedFile(
+      name: 'short.gpx',
+      content: '<gpx><rte><rtept lat="31.23" lon="121.47"/>'
+          '<rtept lat="31.231" lon="121.47"/></rte></gpx>',
+    ));
+    RideSession? selected;
+    await tester.pumpWidget(MaterialApp(home: Builder(builder: (context) {
+      return Scaffold(body: TextButton(
+        onPressed: () async {
+          selected = await Navigator.of(context).push<RideSession>(
+            MaterialPageRoute(builder: (_) => RideHistoryScreen(
+              repository: repo,
+              gpxPicker: picker,
+              enableNavigation: true,
+            )),
+          );
+        },
+        child: const Text('打开历史'),
+      ));
+    })));
+    await tester.tap(find.text('打开历史'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('导入 GPX'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('导航路书'));
+    await tester.pumpAndSettle();
+    expect(selected?.points, hasLength(2));
+    expect(repo.saved, isEmpty);
+  });
+
   testWidgets('历史列表数值与单位使用不同字体，数字完整不截断', (tester) async {
     await tester.pumpWidget(MaterialApp(
       home: RideHistoryScreen(repository: _FakeRepo(_ride())),
@@ -144,7 +317,7 @@ void main() {
     await tester.pumpWidget(MaterialApp(
       home: RideDetailScreen(
         ride: _ride(),
-        loadMap: (_) => Completer<Uint8List>().future,
+        mapBuilder: _stubMapBuilder,
       ),
     ));
 
@@ -154,7 +327,7 @@ void main() {
     final chart = find.byType(SpeedElevationChart);
     expect(tester.getSize(map), const Size(390, 844));
     expect(tester.getSize(sheet).height, closeTo(844 * 0.53, 0.1));
-    expect(find.byKey(const ValueKey('ride-track-grid')), findsOneWidget);
+    expect(find.byKey(const ValueKey('ride-sdk-map')), findsOneWidget);
     expect(find.text('午后骑行').hitTestable(), findsOneWidget);
     expect(find.text('12.68 km').hitTestable(), findsOneWidget);
     expect(chart.hitTestable(), findsNothing);
@@ -168,53 +341,121 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('在线底图请求失败后恢复网格轨迹并允许重试', (tester) async {
+  testWidgets('详情页把轨迹交给原生地图：相机按范围取景，起终点各一个标记',
+      (tester) async {
     await tester.binding.setSurfaceSize(const Size(480, 1200));
     addTearDown(() => tester.binding.setSurfaceSize(null));
+    _mapCalls.clear();
 
-    final requests = <Uri>[];
     await tester.pumpWidget(MaterialApp(
       home: RideDetailScreen(
         ride: _ride(),
-        loadMap: (uri) async {
-          requests.add(uri);
-          throw StateError('Map unavailable');
-        },
+        mapBuilder: _stubMapBuilder,
       ),
     ));
-    final uri = requests.single;
-    expect(uri.host, 'apis.map.qq.com');
-    expect(uri.path, '/ws/staticmap/v2/');
-    expect(uri.queryParameters['path'], startsWith('color:0x3ddc8c|'));
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('ride-tencent-map')), findsNothing);
-    expect(find.byKey(const ValueKey('ride-track-grid')), findsOneWidget);
-    expect(find.text('重试腾讯地图'), findsOneWidget);
-    await tester.tap(find.text('重试腾讯地图'));
-    await tester.pumpAndSettle();
-    expect(requests, [uri, uri]);
+
+    final call = _mapCalls.single;
+    // 两个点跨 0.01° 经纬度，视野应落在 14~17 级之间（整条轨迹在画面内）。
+    expect(call.camera.zoom, inInclusiveRange(13, 17));
+    // 中心取轨迹包围盒中点并转成 GCJ-02（腾讯底图坐标系）。
+    final expectedCenter = wgs84ToGcj02(31.235, 121.475);
+    expect(call.camera.target.latitude, closeTo(expectedCenter.lat, 1e-9));
+    expect(call.camera.target.longitude, closeTo(expectedCenter.lon, 1e-9));
+    expect(expectedCenter.lat, isNot(closeTo(31.235, 1e-6)),
+        reason: '必须做过 WGS-84 → GCJ-02 偏移，否则会与底图错位');
+    expect(call.polylines, hasLength(1));
+    expect(call.polylines.first.points, hasLength(2));
+    expect(call.markers, hasLength(2), reason: '起点与终点各一个标记');
+    expect(find.byKey(const ValueKey('ride-sdk-map')), findsOneWidget);
+    expect(find.byKey(const ValueKey('ride-track-grid')), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 
-  testWidgets('删除骑行记录：二次确认后删除并刷新为空态', (tester) async {
+  testWidgets('网格轨迹不再显示非导航地图说明文字', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(MaterialApp(
+      home: RideDetailScreen(
+        ride: _ride(),
+        mapBuilder: _stubMapBuilder,
+      ),
+    ));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('map-layer-toggle')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('ride-track-grid')), findsOneWidget);
+    expect(find.text('简略网格轨迹 · 非导航地图'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('地图只铺满可见区域，图层按钮仍在右上角', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(MaterialApp(
+      home: RideDetailScreen(
+        ride: _ride(),
+        mapBuilder: _stubMapBuilder,
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    final map = find.byKey(const ValueKey('ride-sdk-map'));
+    expect(map, findsOneWidget);
+    // 详情面板盖住下半屏，地图只渲染露出来的那部分，轨迹不会被压住。
+    expect(tester.getSize(map).height, closeTo(844 * 0.47, 1));
+
+    final toggle =
+        tester.getCenter(find.byKey(const ValueKey('map-layer-toggle')));
+    expect(toggle.dx, greaterThan(280), reason: '切换按钮仍在右上角');
+    expect(toggle.dy, lessThan(100));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('左滑露出删除按钮，点击删除并二次确认后刷新为空态', (tester) async {
     final repo = _FakeRepo(_ride());
     await tester.pumpWidget(MaterialApp(
       home: RideHistoryScreen(repository: repo),
     ));
     await tester.pump();
 
-    // 点删除按钮，弹出确认框
-    await tester.tap(find.byKey(const ValueKey('delete-r1')));
+    final card = find.byKey(const ValueKey('ride-card-r1'));
+    final delete = find.byKey(const ValueKey('delete-r1'));
+    expect(delete, findsOneWidget);
+    expect(delete.hitTestable(), findsNothing, reason: '默认状态删除按钮被卡片挡住');
+    expect(find.text('午后骑行').hitTestable(), findsOneWidget);
+
+    // 左滑卡片，右侧露出删除按钮
+    await tester.drag(card, const Offset(-100, 0));
+    await tester.pumpAndSettle();
+    expect(delete.hitTestable(), findsOneWidget, reason: '左滑后删除按钮可点击');
+    expect(repo.deleted, isFalse);
+
+    // 展开状态下点卡片只收起，不进详情
+    await tester.tap(card);
+    await tester.pumpAndSettle();
+    expect(delete.hitTestable(), findsNothing, reason: '再次点卡片应收起按钮');
+    expect(find.byKey(const ValueKey('ride-detail-sheet')), findsNothing);
+
+    // 再次左滑，点删除按钮弹出确认框
+    await tester.drag(card, const Offset(-100, 0));
+    await tester.pumpAndSettle();
+    await tester.tap(delete);
     await tester.pump();
     expect(find.text('删除骑行记录'), findsOneWidget);
     expect(repo.deleted, isFalse, reason: '确认前不应删除');
 
-    // 取消：不删除
+    // 取消：不删除，按钮保持展开
     await tester.tap(find.byKey(const ValueKey('delete-cancel')));
-    await tester.pump();
+    await tester.pumpAndSettle();
     expect(repo.deleted, isFalse);
+    expect(delete.hitTestable(), findsOneWidget, reason: '取消后按钮应保持展开');
 
-    // 再次点删除并确认
-    await tester.tap(find.byKey(const ValueKey('delete-r1')));
+    // 点删除并确认
+    await tester.tap(delete);
     await tester.pump();
     await tester.tap(find.byKey(const ValueKey('delete-confirm')));
     await tester.pump();
@@ -223,6 +464,263 @@ void main() {
     expect(repo.deleted, isTrue);
     expect(find.text('还没有骑行记录'), findsOneWidget, reason: '删除后刷新为空态');
     expect(find.byKey(const ValueKey('delete-r1')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('多选两段骑行合并：新记录落库，原记录保留并刷新列表', (tester) async {
+    final repo = _FakeRepo(_ride(), rides: [_ride(), _secondRide()]);
+    await tester.pumpWidget(MaterialApp(
+      home: RideHistoryScreen(repository: repo),
+    ));
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('merge-entry')));
+    await tester.pumpAndSettle();
+    expect(find.text('已选择 0 段'), findsOneWidget);
+    final confirmButton =
+        tester.widget<IconButton>(find.byKey(const ValueKey('merge-confirm')));
+    expect(confirmButton.onPressed, isNull, reason: '少于两段不能合并');
+
+    await tester.tap(find.byKey(const ValueKey('merge-select-r1')));
+    await tester.tap(find.byKey(const ValueKey('merge-select-r2')));
+    await tester.pumpAndSettle();
+    expect(find.text('已选择 2 段'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('merge-confirm')));
+    await tester.pumpAndSettle();
+    expect(find.text('合并骑行记录'), findsOneWidget);
+    expect(find.text('合计 18.08 km · 52:18'), findsOneWidget);
+    expect(find.text('原来的 2 段记录会保留，不会删除。'), findsOneWidget);
+    expect(repo.saved, isEmpty, reason: '确认前不应写入');
+    expect(repo.deletedIds, isEmpty);
+
+    await tester.enterText(
+        find.byKey(const ValueKey('merge-name-field')), '两段合并骑行');
+    await tester.tap(find.byKey(const ValueKey('merge-dialog-confirm')));
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    expect(repo.saved, hasLength(1));
+    final merged = repo.saved.single;
+    expect(merged.name, '两段合并骑行');
+    expect(merged.distanceKm, closeTo(18.08, 1e-9));
+    expect(merged.points, hasLength(4));
+    expect(merged.points.where((p) => p.gapBefore), hasLength(1));
+    expect(repo.deletedIds, isEmpty, reason: '合并不能删除原记录');
+    expect(find.text('已生成合并记录，原记录已保留'), findsOneWidget);
+    expect(find.byKey(const ValueKey('merge-entry')), findsOneWidget,
+        reason: '合并后应退出选择模式');
+    expect(find.byKey(const ValueKey('ride-card-r1')), findsOneWidget,
+        reason: '原记录 r1 应仍在列表');
+    expect(find.byKey(const ValueKey('ride-card-r2')), findsOneWidget,
+        reason: '原记录 r2 应仍在列表');
+    expect(find.byKey(ValueKey('ride-card-${merged.id}')), findsOneWidget,
+        reason: '新合并记录应与原记录同时存在');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('合并取消不改动记录；全选可一次勾选全部', (tester) async {
+    final repo = _FakeRepo(_ride(), rides: [_ride(), _secondRide()]);
+    await tester.pumpWidget(MaterialApp(
+      home: RideHistoryScreen(repository: repo),
+    ));
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('merge-entry')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('merge-select-all')));
+    await tester.pumpAndSettle();
+    expect(find.text('已选择 2 段'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('merge-confirm')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('merge-cancel')));
+    await tester.pumpAndSettle();
+
+    expect(repo.saved, isEmpty);
+    expect(repo.deletedIds, isEmpty);
+    expect(find.text('已选择 2 段'), findsOneWidget,
+        reason: '取消后仍在选择模式，方便重新选择');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('详情页导出 GPX：点击后保存文件并提示', (tester) async {
+    final picker = _FakePicker();
+    await tester.pumpWidget(MaterialApp(
+      home: RideDetailScreen(
+        ride: _ride(),
+        mapBuilder: _stubMapBuilder,
+        gpxPicker: picker,
+      ),
+    ));
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('gpx-export-button')));
+    await tester.pumpAndSettle();
+
+    expect(picker.savedName, contains('午后骑行_20261121_1714.gpx'));
+    expect(picker.savedContent, contains('<gpx'));
+    expect(picker.savedContent, contains('31.230000'));
+    expect(find.text('GPX 已导出：${picker.savedName}'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('列表页导入 GPX：确认后入库并刷新', (tester) async {
+    final repo = _FakeRepo(_ride());
+    final picker = _FakePicker(
+        picked: GpxPickedFile(name: 'track.gpx', content: _validGpx()));
+    await tester.pumpWidget(MaterialApp(
+      home: RideHistoryScreen(repository: repo, gpxPicker: picker),
+    ));
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('gpx-import-button')));
+    await tester.pumpAndSettle();
+    expect(find.text('导入 GPX'), findsOneWidget);
+    expect(find.text('可导入 1 条骑行'), findsOneWidget);
+    expect(repo.saved, isEmpty, reason: '确认前不应入库');
+
+    await tester.tap(find.byKey(const ValueKey('gpx-import-confirm')));
+    await tester.pumpAndSettle();
+
+    expect(repo.saved.length, 1);
+    expect(repo.saved.single.name, '导入的骑行');
+    expect(repo.saved.single.points.length, 12);
+    expect(find.text('已导入 1 条骑行记录'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('导入取消时保持列表不变', (tester) async {
+    final repo = _FakeRepo(_ride());
+    final picker = _FakePicker(
+        picked: GpxPickedFile(name: 'x.gpx', content: _validGpx()));
+    await tester.pumpWidget(MaterialApp(
+      home: RideHistoryScreen(repository: repo, gpxPicker: picker),
+    ));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('gpx-import-button')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('gpx-import-cancel')));
+    await tester.pumpAndSettle();
+    expect(repo.saved, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('图层图标一键切换地图详情与网格', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(MaterialApp(
+      home: RideDetailScreen(
+        ride: _ride(),
+        mapBuilder: _stubMapBuilder,
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    final toggle = find.byKey(const ValueKey('map-layer-toggle'));
+    expect(toggle, findsOneWidget);
+    expect(find.byIcon(Icons.layers), findsOneWidget);
+    expect(find.byTooltip('切换到简化网格轨迹'), findsOneWidget);
+
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('ride-track-grid')), findsOneWidget);
+    expect(find.byKey(const ValueKey('ride-sdk-map')), findsNothing);
+    expect(find.byIcon(Icons.layers_outlined), findsOneWidget);
+    expect(find.byTooltip('显示腾讯地图底图'), findsOneWidget);
+
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('ride-sdk-map')), findsOneWidget);
+    expect(find.byKey(const ValueKey('ride-track-grid')), findsNothing);
+    expect(find.byIcon(Icons.layers), findsOneWidget);
+    expect(find.byTooltip('切换到简化网格轨迹'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('网格地图轨迹与腾讯地图一样按相对速度显示红绿分段', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    RidePoint point(double offset, double speed) => RidePoint(
+          lat: 31.23 + offset,
+          lon: 121.47 + offset,
+          alt: 0,
+          t: DateTime(2026, 11, 25, 12)
+              .add(Duration(seconds: (offset * 100000).round())),
+          speedKmh: speed,
+        );
+    final ride = RideSession(
+      id: 'r-speed',
+      startTime: DateTime(2026, 11, 25, 12),
+      endTime: DateTime(2026, 11, 25, 13),
+      movingSeconds: 3600,
+      distanceKm: 1,
+      avgSpeedKmh: 10,
+      maxSpeedKmh: 40,
+      ascentM: 0,
+      descentM: 0,
+      calories: 100,
+      name: '变速骑行',
+      points: [
+        point(0, 5),
+        point(0.001, 6),
+        point(0.002, 5.5),
+        point(0.003, 11),
+        point(0.004, 12),
+        point(0.005, 12.5),
+      ],
+    );
+
+    await tester.pumpWidget(MaterialApp(
+      home: RideDetailScreen(
+        ride: ride,
+        mapBuilder: _stubMapBuilder,
+      ),
+    ));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('map-layer-toggle')));
+    await tester.pumpAndSettle();
+
+    final finder = find.byKey(const ValueKey('ride-track-grid'));
+    final size = tester.getSize(finder);
+    final painter = tester.widget<CustomPaint>(finder).painter!;
+    // 光栅化由引擎在真实异步区完成，必须放在 runAsync 里，
+    // 否则 testWidgets 的 fake async 永远等不到 Future 完成。
+    final pixels = await tester.runAsync(() async {
+      final recorder = ui.PictureRecorder();
+      painter.paint(Canvas(recorder), size);
+      final image = await recorder.endRecording().toImage(
+            size.width.round(),
+            size.height.round(),
+          );
+      final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      image.dispose();
+      return data;
+    });
+    expect(pixels, isNotNull);
+    final bytes = pixels!;
+
+    int pixelCount(Color target) {
+      final tr = (target.r * 255).round();
+      final tg = (target.g * 255).round();
+      final tb = (target.b * 255).round();
+      var count = 0;
+      for (var i = 0; i < bytes.lengthInBytes; i += 4) {
+        if ((bytes.getUint8(i) - tr).abs() < 24 &&
+            (bytes.getUint8(i + 1) - tg).abs() < 24 &&
+            (bytes.getUint8(i + 2) - tb).abs() < 24 &&
+            bytes.getUint8(i + 3) == 255) {
+          count++;
+        }
+      }
+      return count;
+    }
+
+    expect(pixelCount(const Color(0xFFF5433A)), greaterThan(20),
+        reason: '相对慢段应绘制红色');
+    expect(pixelCount(const Color(0xFF00F57A)), greaterThan(20),
+        reason: '相对快段应绘制亮绿色');
     expect(tester.takeException(), isNull);
   });
 }

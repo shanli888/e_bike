@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../models/ride_record.dart';
 import 'ble_service.dart';
 import 'gps_service.dart';
 import 'ride_recorder.dart';
@@ -16,6 +17,7 @@ class RideTimeService extends ChangeNotifier {
     required this.isConnected,
     required this.speedKmh,
     this.recordState,
+    this.recorderElapsed,
   }) {
     _timer = Timer.periodic(const Duration(seconds: 1), (_) => _onTimer());
   }
@@ -28,6 +30,7 @@ class RideTimeService extends ChangeNotifier {
     BleService ble,
     GpsService gps, {
     RideRecordState Function()? recordState,
+    Duration Function()? recorderElapsed,
   }) {
     return RideTimeService(
       isConnected: () => ble.isConnected,
@@ -37,6 +40,7 @@ class RideTimeService extends ChangeNotifier {
         return data.speedAvailable ? data.speed : null;
       },
       recordState: recordState,
+      recorderElapsed: recorderElapsed,
     );
   }
 
@@ -48,6 +52,10 @@ class RideTimeService extends ChangeNotifier {
 
   /// 骑行记录状态；提供后计时器跟随「开始/暂停/结束」而非纯速度。
   final RideRecordState Function()? recordState;
+
+  /// 由后台服务累加的时长。提供后直接采用，避免本地 Timer 在后台被冻结
+  /// 导致时钟停走；回到前台时立即显示服务里的真实时长。
+  final Duration Function()? recorderElapsed;
 
   Timer? _timer;
   DateTime? _lastTick;
@@ -61,11 +69,8 @@ class RideTimeService extends ChangeNotifier {
   /// 是否正在计时（速度 > 0）
   bool get running => _running;
 
-  /// HH:MM（小时超过 99 时不截断）
-  String get display {
-    String two(int v) => v.toString().padLeft(2, '0');
-    return '${two(_elapsed.inHours)}:${two(_elapsed.inMinutes % 60)}';
-  }
+  /// mm:ss；超过 1 小时显示 h:mm:ss，与历史记录/通知保持一致。
+  String get display => RideSession.formatDuration(_elapsed.inSeconds);
 
   void _onTimer() => tick(DateTime.now());
 
@@ -82,11 +87,21 @@ class RideTimeService extends ChangeNotifier {
       // 接入骑行记录：计时器跟随「开始/暂停/结束」状态。
       final state = stateProvider();
       if (state == RideRecordState.recording) {
-        // 点开始即走字，不再依赖瞬时速度（自动暂停由记录器自身判定）
-        _running = validInterval;
-        if (_running) _elapsed += dt;
+        final serviceElapsed = recorderElapsed?.call();
+        if (serviceElapsed != null) {
+          // 后台服务持续累加；本地 Timer 只负责唤醒 UI 刷新
+          _elapsed = serviceElapsed;
+          _running = true;
+        } else {
+          // 点开始即走字，不再依赖瞬时速度（自动暂停由记录器自身判定）
+          _running = validInterval;
+          if (_running) _elapsed += dt;
+        }
       } else if (state == RideRecordState.paused) {
-        // 暂停：停走但保留已累计时长
+        // 暂停：停走但保留已累计时长。恢复骑行可能直接处于暂停态，
+        // 仍需同步服务时长，否则回到前台会错误显示 00:00。
+        final serviceElapsed = recorderElapsed?.call();
+        if (serviceElapsed != null) _elapsed = serviceElapsed;
         _running = false;
       } else {
         // idle：结束或未开始，归零待命

@@ -1,9 +1,27 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:bike_computer/models/ride_record.dart';
+import 'package:bike_computer/services/ride_notification.dart';
 import 'package:bike_computer/services/ride_recorder.dart';
 import 'package:bike_computer/services/ride_repository.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:geolocator/geolocator.dart';
+
+/// 记录通知调用，验证骑行状态变化会同步到状态栏。
+class _FakeNotification implements RideNotification {
+  final List<String> events = <String>[];
+
+  @override
+  Future<void> show(String title, String text) async {
+    events.add('show|$title|$text');
+  }
+
+  @override
+  Future<void> hide() async {
+    events.add('hide');
+  }
+}
 
 RideSession _sample() => RideSession(
       id: 'ride_1000',
@@ -65,6 +83,40 @@ void main() {
       expect(_sample().avgHeartRate, isNull);
       expect(_sample().avgPower, isNull);
     });
+
+    test('有效骑行门槛：只看里程 ≥1 km，时长不再作为条件', () {
+      RideSession ride({
+        required double km,
+        required int duration,
+        int? moving,
+      }) {
+        final start = DateTime(2026, 11, 26, 9);
+        return RideSession(
+          id: 'x',
+          startTime: start,
+          endTime: start.add(Duration(seconds: duration)),
+          movingSeconds: moving ?? duration,
+          distanceKm: km,
+          avgSpeedKmh: 0,
+          maxSpeedKmh: 0,
+          ascentM: 0,
+          descentM: 0,
+          calories: 0,
+          name: 'x',
+        );
+      }
+
+      expect(ride(km: 0.999, duration: 300).isWorthRecording, isFalse);
+      expect(ride(km: 0.5, duration: 30).isWorthRecording, isFalse);
+      expect(ride(km: 0.4, duration: 45).isWorthRecording, isFalse);
+      // 里程达标即可：时长再短、移动时长为 0 也保留。
+      expect(ride(km: 1.0, duration: 0).isWorthRecording, isTrue);
+      expect(ride(km: 1.2, duration: 5).isWorthRecording, isTrue);
+      expect(ride(km: 1.2, duration: 59).isWorthRecording, isTrue);
+      expect(ride(km: 1.2, duration: 90, moving: 40).isWorthRecording, isTrue);
+      expect(ride(km: 1.5, duration: 120, moving: 0).isWorthRecording, isTrue);
+      expect(ride(km: 12.68, duration: 1938).isWorthRecording, isTrue);
+    });
   });
 
   group('RideRepository 本地存储', () {
@@ -112,6 +164,38 @@ void main() {
       await repo.save(_sample());
       await repo.delete('ride_1000');
       expect((await repo.listAll()).isEmpty, isTrue);
+    });
+
+    test('里程不足 1 km 的记录不进入列表与统计，但文件本身保留', () async {
+      final short = RideSession(
+        id: 'ride_short',
+        startTime: DateTime(2026, 11, 26, 10),
+        endTime: DateTime(2026, 11, 26, 10, 1),
+        movingSeconds: 45,
+        distanceKm: 0.4,
+        avgSpeedKmh: 32,
+        maxSpeedKmh: 40,
+        ascentM: 0,
+        descentM: 0,
+        calories: 5,
+        name: '误触',
+      );
+      await repo.save(short);
+      await repo.save(_sample());
+
+      final list = await repo.listAll();
+      expect(list.length, 1);
+      expect(list.single.id, 'ride_1000');
+      final totals = await repo.totals();
+      expect(totals.count, 1);
+      expect(totals.distanceKm, closeTo(12.68, 1e-6));
+      // 只过滤展示，不删除用户文件。
+      final files = Directory('${tmp.path}${Platform.pathSeparator}rides')
+          .listSync()
+          .whereType<File>()
+          .where((f) => f.path.endsWith('.json'))
+          .toList();
+      expect(files.length, 2);
     });
   });
 
@@ -174,6 +258,197 @@ void main() {
       expect(ap.lowCount, 2);
       ap.reset();
       expect(ap.lowCount, 0);
+    });
+
+    test('enabled=false 时低速不再自动暂停', () {
+      final ap = SpeedAutoPause(enabled: false);
+      for (var i = 0; i < 20; i++) {
+        expect(ap.feed(0), isNull);
+      }
+      expect(ap.lowCount, 0);
+      expect(ap.feed(6), isNull);
+    });
+  });
+
+  group('RideRecorder 连续多段骑行', () {
+    Position pos(double lat, double lon, double speed, DateTime t) => Position(
+          latitude: lat,
+          longitude: lon,
+          timestamp: t,
+          accuracy: 5,
+          altitude: 10,
+          altitudeAccuracy: 1,
+          heading: 0,
+          headingAccuracy: 1,
+          speed: speed,
+          speedAccuracy: 1,
+        );
+
+    test('第二段骑行里程从 0 开始，结束后正常落库两条', () async {
+      final tmp = await Directory.systemTemp.createTemp('ride_two_legs_');
+      addTearDown(() async {
+        if (await tmp.exists()) await tmp.delete(recursive: true);
+      });
+      final repo = RideRepository(dir: tmp);
+      final controller = StreamController<Position>.broadcast();
+      var clock = DateTime(2026, 11, 26, 8);
+      final recorder = RideRecorder(
+        repo,
+        positionStream: () => controller.stream,
+        locationReady: () async => null,
+        now: () => clock,
+      );
+
+      Future<void> feedRide(DateTime start) async {
+        for (var i = 0; i <= 30; i++) {
+          clock = start.add(Duration(seconds: i * 4));
+          controller.add(pos(31.2 + i * 0.0009, 121.47, 5, clock));
+          await Future<void>.delayed(Duration.zero);
+        }
+      }
+
+      // 第一段
+      expect(await recorder.start(), isTrue);
+      await feedRide(clock);
+      expect(recorder.distanceKm, greaterThan(1.0));
+      expect(recorder.elapsed.inSeconds, greaterThanOrEqualTo(60));
+      final first = await recorder.finish();
+      expect(first, isNotNull, reason: '第一段应达标保存');
+
+      // 第二段：里程必须重新从 0 起算
+      expect(recorder.distanceKm, 0);
+      expect(recorder.state, RideRecordState.idle);
+      clock = clock.add(const Duration(minutes: 10));
+      expect(await recorder.start(), isTrue);
+      expect(recorder.distanceKm, 0, reason: '新一段开始时里程必须清零');
+      final secondStart = clock;
+      await feedRide(secondStart);
+      expect(recorder.distanceKm, greaterThan(1.0), reason: '第二段里程独立累加');
+      final second = await recorder.finish();
+      expect(second, isNotNull, reason: '第二段达标应保存');
+
+      final all = await repo.listAll();
+      expect(all.length, 2);
+      expect(all.any((r) => r.id == first!.id), isTrue);
+      expect(all.any((r) => r.id == second!.id), isTrue);
+      await controller.close();
+      recorder.dispose();
+    });
+
+    test('第二段太短仍不落库，但状态复位可继续第三段', () async {
+      final tmp = await Directory.systemTemp.createTemp('ride_short_leg_');
+      addTearDown(() async {
+        if (await tmp.exists()) await tmp.delete(recursive: true);
+      });
+      final repo = RideRepository(dir: tmp);
+      final controller = StreamController<Position>.broadcast();
+      var clock = DateTime(2026, 11, 26, 8);
+      final recorder = RideRecorder(
+        repo,
+        positionStream: () => controller.stream,
+        locationReady: () async => null,
+        now: () => clock,
+      );
+
+      Future<void> feedRide(DateTime start, int count) async {
+        for (var i = 0; i <= count; i++) {
+          clock = start.add(Duration(seconds: i * 4));
+          controller.add(pos(31.2 + i * 0.0009, 121.47, 5, clock));
+          await Future<void>.delayed(Duration.zero);
+        }
+      }
+
+      expect(await recorder.start(), isTrue);
+      await feedRide(clock, 30);
+      expect(await recorder.finish(), isNotNull);
+
+      // 第二段只有 2 个点，里程不足 1 km
+      clock = clock.add(const Duration(minutes: 10));
+      expect(await recorder.start(), isTrue);
+      await feedRide(clock, 1);
+      expect(await recorder.finish(), isNull);
+      expect(recorder.state, RideRecordState.idle);
+      expect((await repo.listAll()).length, 1);
+
+      await controller.close();
+      recorder.dispose();
+    });
+  });
+
+  group('RideRecorder 状态栏通知', () {
+    Position pos(double lat, double lon, double speed, DateTime t) => Position(
+          latitude: lat,
+          longitude: lon,
+          timestamp: t,
+          accuracy: 5,
+          altitude: 10,
+          altitudeAccuracy: 1,
+          heading: 0,
+          headingAccuracy: 1,
+          speed: speed,
+          speedAccuracy: 1,
+        );
+
+    test('开始/暂停/继续/结束都会同步通知，结束后隐藏', () async {
+      final tmp = await Directory.systemTemp.createTemp('ride_notif_');
+      addTearDown(() async {
+        if (await tmp.exists()) await tmp.delete(recursive: true);
+      });
+      final controller = StreamController<Position>.broadcast();
+      var clock = DateTime(2026, 11, 26, 9);
+      final notif = _FakeNotification();
+      final recorder = RideRecorder(
+        RideRepository(dir: tmp),
+        positionStream: () => controller.stream,
+        locationReady: () async => null,
+        now: () => clock,
+        notification: notif,
+      );
+
+      expect(await recorder.start(), isTrue);
+      await Future<void>.delayed(Duration.zero);
+      expect(notif.events.first, startsWith('show|骑行记录中|'));
+      expect(notif.events.first, contains('0.00 km'));
+
+      // 喂几帧有效移动，通知里的距离会更新
+      for (var i = 0; i <= 6; i++) {
+        clock = clock.add(const Duration(seconds: 4));
+        controller.add(pos(31.2 + i * 0.0009, 121.47, 5, clock));
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(
+        notif.events.last,
+        isNot(contains('0.00 km')),
+        reason: '移动后通知正文应显示累计里程',
+      );
+
+      recorder.pause();
+      await Future<void>.delayed(Duration.zero);
+      expect(notif.events.last, startsWith('show|骑行已暂停|'));
+
+      recorder.resume();
+      await Future<void>.delayed(Duration.zero);
+      expect(notif.events.last, startsWith('show|骑行记录中|'));
+
+      await recorder.finish();
+      expect(notif.events.last, 'hide');
+      await controller.close();
+      recorder.dispose();
+    });
+
+    test('清理遗留通知会发出 hide', () async {
+      final tmp = await Directory.systemTemp.createTemp('ride_notif_stale_');
+      addTearDown(() async {
+        if (await tmp.exists()) await tmp.delete(recursive: true);
+      });
+      final notif = _FakeNotification();
+      final recorder = RideRecorder(
+        RideRepository(dir: tmp),
+        notification: notif,
+      );
+      await recorder.clearStaleNotification();
+      expect(notif.events, ['hide']);
+      recorder.dispose();
     });
   });
 

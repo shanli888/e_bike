@@ -52,6 +52,25 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <!-- 骑行记录前台服务：后台持续计时、采集轨迹并更新状态栏通知 -->
+        <service
+            android:name=".RideTrackingService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="location" />
+
+        <!-- 控制中心（快捷设置）骑行磁贴：开始/暂停/继续并显示时长与里程 -->
+        <service
+            android:name=".RideTileService"
+            android:label="@string/ride_tile_label"
+            android:icon="@mipmap/ic_launcher"
+            android:exported="true"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data

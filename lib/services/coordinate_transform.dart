@@ -43,6 +43,23 @@ GcjPoint wgs84ToGcj02(double lat, double lon) {
   return GcjPoint(lat + dLat, lon + dLon);
 }
 
+/// 将 GCJ-02 坐标反向转换为 WGS-84（用于导入国内地图导出的 GPX）。
+///
+/// 正向偏移没有解析逆函数，这里用迭代逼近：把当前估计当作 WGS-84 正向偏移一次，
+/// 用目标值与偏移结果的差修正估计。5 次迭代的残余误差约 1e-7 度（厘米级），
+/// 足够轨迹展示与里程计算使用。境外坐标不做偏移，直接返回。
+GcjPoint gcj02ToWgs84(double lat, double lon) {
+  if (_outOfChina(lat, lon)) return GcjPoint(lat, lon);
+  var wgsLat = lat;
+  var wgsLon = lon;
+  for (var i = 0; i < 5; i++) {
+    final shifted = wgs84ToGcj02(wgsLat, wgsLon);
+    wgsLat += lat - shifted.lat;
+    wgsLon += lon - shifted.lon;
+  }
+  return GcjPoint(wgsLat, wgsLon);
+}
+
 /// 粗略判断是否在中国大陆范围（含台湾、海南），境外不做 GCJ-02 偏移。
 bool _outOfChina(double lat, double lon) {
   if (lon < 72.004 || lon > 137.8347) return true;

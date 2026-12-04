@@ -134,29 +134,9 @@ tools/make_icon.py              生成各密度启动图标
 同时兼容标准 CSC（`0x1816 / 0x2A5B`）：用轮圈累计值与事件时间算瞬时速度和里程，
 CSC 轮径取设置页的手机本地设置，周长按直径乘 π 估算；当前 LVBU BF 速度来自电机，不使用此轮径。本车没有踏频传感器，曲柄部分不解析、界面也不显示。
 
-## 本机构建环境
-
-| 组件 | 版本 / 位置 |
-| --- | --- |
-| Flutter | 3.47.9 stable（Dart 3.13.7）· `E:\install\flutter` |
-| JDK | Microsoft OpenJDK 17.0.13 · `E:\install\jdk17\jdk-17.0.13+11` |
-| Android SDK | Platform 36 / Build-Tools 36.0.0 · `E:\install\androidsdk` |
-| Gradle | 9.3.1（wrapper 自动下载） |
-
-`JAVA_HOME` / `ANDROID_HOME` / `Path` 已写入用户环境变量。`E:\flutter` 下另有一份 SDK，
-当前 `Path` 指向 `E:\install\flutter`，两者选其一即可。
-
 ## 构建 / 安装
 
-```powershell
-cd E:\dswork\bike_computer
-flutter pub get
-flutter analyze
-flutter test
-flutter build apk --release --dart-define-from-file=local_config.json
-# 产物：build\app\outputs\flutter-apk\app-release.apk
-adb install -r build\app\outputs\flutter-apk\app-release.apk
-```
+Windows 下打 Android release APK，请按 [Windows Android APK 打包手册](docs/android-build.md) 执行。手册包含工具链检查、本地 Gradle ZIP、构建日志、卡住时的排查和产物验收。
 
 调试（热重载）：`flutter run -d <设备序列号>`。
 
@@ -188,3 +168,12 @@ release 签名配置保存在未提交的 `android/key.properties`，keystore �
 - [ ] 限速 / 头灯 / EBS 电子刹车的 UI（命令构造已就绪，缺确认后的命令字）。
 - [x] 连接后保持屏幕常亮（1.6.44 起接入 `wakelock_plus`，控制器或闪控任一连上即常亮）。
 - [ ] iOS 端未在 macOS 上验证（`Info.plist` 已加蓝牙用途描述）。
+
+
+### 骑行导航
+
+打开底部「导航」并取得定位后，点击「目的地」，搜索附近的地点或地址。选择结果后可预览骑行路线，点击「开始导航」后，地图卡片会显示下一步指引、剩余距离和到达提示。偏航时可点击「重新规划」。
+
+原生底图使用 `TENCENT_MAP_ANDROID_KEY`，目的地搜索与骑行路线复用 `RIDE_MAP_TILE_KEY` 对应的腾讯地图 WebService 权限。该 Key 开启签名校验时需要同时配置 `RIDE_MAP_SECRET_KEY`，使用现有的 `--dart-define-from-file=local_config.json` 构建即可。
+
+历史骑行详情中的「沿轨迹导航」可复用记录路线。在骑行历史的「导入 GPX」中选择文件和坐标系后，可点「导航路书」直接使用路书。导航页会先规划到原轨迹起点，到达后自动切换为沿原轨迹骑行。多段轨迹的断点之间会单独规划连接路线。

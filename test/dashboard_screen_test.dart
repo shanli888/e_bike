@@ -312,7 +312,7 @@ void main() {
     expect(find.text('总里程'), findsNothing);
     expect(find.text('停止'), findsNothing);
 
-    // 骑行时间保留，但去掉「骑行时间」文字，只留 icon + HH:MM 数码管。
+    // 骑行时间保留，但去掉「骑行时间」文字，只留 icon + 时长数码管。
     expect(find.text('骑行时间'), findsNothing);
     expect(_key('ride-time'), findsNothing);
 
@@ -670,7 +670,7 @@ void main() {
     connected.dispose();
   });
 
-  testWidgets('骑行时间 HH:MM 且忽略设备上报的行程时长', (tester) async {
+  testWidgets('骑行时间由本地计时器驱动且忽略设备上报的行程时长', (tester) async {
     final ble = BleService();
     ble.bikeData.clearReadOnlyAvailability();
     ble.bikeData.speed = 18.2;
@@ -1358,7 +1358,8 @@ void main() {
     ble.bikeData.speed = 30.0;
     ble.bikeData.speedAvailable = true;
     final connected = _ConnectedBleService(ble);
-    await tester.pumpWidget(_wrap(_screen(), connected, GpsService()));
+    await tester.pumpWidget(
+        _wrap(_screen(), connected, _TestGpsService()));
 
     final gauge = find.byKey(const ValueKey('speed-gauge-page'));
     expect(tester.widget<AnimatedOpacity>(gauge).opacity, 1.0);
@@ -1374,12 +1375,18 @@ void main() {
             .opacity,
         1.0);
 
-    // 连续向左滑也能绕回表盘。
+    // 两个码表视图循环切换。
     await tester.drag(gauge, const Offset(-160, 0));
     await tester.pumpAndSettle();
     expect(tester.widget<AnimatedOpacity>(gauge).opacity, 1.0);
+    expect(find.byKey(const ValueKey('speed-map-page')), findsNothing);
 
-    await tester.drag(gauge, const Offset(160, 0));
+    final dots = find.descendant(
+      of: find.byKey(const ValueKey('speed-page-indicator')),
+      matching: find.byType(GestureDetector),
+    );
+    expect(dots, findsNWidgets(2));
+    await tester.tap(dots.at(1));
     await tester.pumpAndSettle();
     expect(tester.widget<AnimatedOpacity>(gauge).opacity, 0.0);
 
@@ -1391,15 +1398,16 @@ void main() {
     connected.dispose();
   });
 
-  testWidgets('闪控左右键按下循环切换码表，抬起不翻页', (tester) async {
+  testWidgets('闪控左右键按下切换两种码表，抬起不翻页', (tester) async {
     final remote = Br80Service(onAssistStep: (_) async {});
     await tester.pumpWidget(
-        _wrap(_screen(), BleService(), GpsService(), remote: remote));
+        _wrap(_screen(), BleService(), _TestGpsService(), remote: remote));
 
     final gauge = find.byKey(const ValueKey('speed-gauge-page'));
     double opacity() => tester.widget<AnimatedOpacity>(gauge).opacity;
     expect(opacity(), 1);
 
+    // 两次按下后回到表盘，抬起时保持当前视图。
     for (final code in [0x07, 0x08]) {
       remote.handleKeyFrame([code]);
       await tester.pump();
@@ -1408,6 +1416,9 @@ void main() {
       await tester.pump();
       expect(opacity(), 0);
       remote.handleKeyFrame([code]);
+      await tester.pump();
+      expect(opacity(), 1);
+      remote.handleKeyFrame([code + 0x20]);
       await tester.pump();
       expect(opacity(), 1);
     }

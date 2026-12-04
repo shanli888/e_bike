@@ -15,6 +15,10 @@ class RidePoint {
   final double speedKmh;
   final double accuracy;
 
+  /// 该点是新一段轨迹的起点（合并多段骑行时标记）。
+  /// 绘制与 GPX 导出都会在此断开，避免把两次相隔较远的骑行连成直线。
+  final bool gapBefore;
+
   const RidePoint({
     required this.lat,
     required this.lon,
@@ -22,7 +26,27 @@ class RidePoint {
     required this.t,
     this.speedKmh = 0,
     this.accuracy = 0,
+    this.gapBefore = false,
   });
+
+  RidePoint copyWith({
+    double? lat,
+    double? lon,
+    double? alt,
+    DateTime? t,
+    double? speedKmh,
+    double? accuracy,
+    bool? gapBefore,
+  }) =>
+      RidePoint(
+        lat: lat ?? this.lat,
+        lon: lon ?? this.lon,
+        alt: alt ?? this.alt,
+        t: t ?? this.t,
+        speedKmh: speedKmh ?? this.speedKmh,
+        accuracy: accuracy ?? this.accuracy,
+        gapBefore: gapBefore ?? this.gapBefore,
+      );
 
   Map<String, dynamic> toJson() => {
         'lat': lat,
@@ -31,6 +55,8 @@ class RidePoint {
         't': t.millisecondsSinceEpoch,
         's': speedKmh,
         'ac': accuracy,
+        // 只有断点才写这个字段，老记录与新记录体积保持一致。
+        if (gapBefore) 'g': 1,
       };
 
   factory RidePoint.fromJson(Map<String, dynamic> j) => RidePoint(
@@ -40,6 +66,7 @@ class RidePoint {
         t: DateTime.fromMillisecondsSinceEpoch(j['t'] as int),
         speedKmh: (j['s'] as num?)?.toDouble() ?? 0,
         accuracy: (j['ac'] as num?)?.toDouble() ?? 0,
+        gapBefore: j['g'] == 1 || j['g'] == true,
       );
 }
 
@@ -95,11 +122,23 @@ class RideSession {
     this.avgPower,
   }) : points = points ?? const [];
 
+  /// 有效骑行门槛：只看里程 ≥1 km，骑行时长不再作为过滤条件。
+  /// 短而快的骑行、或 GPS 时间异常的记录，只要里程达标都保留。
+  static const double minDistanceKm = 1.0;
+
+  /// 骑行总时长（含低速暂停），仅用于展示，不参与是否记录的判断。
+  int get durationSeconds => endTime.difference(startTime).inSeconds;
+
+  bool get isWorthRecording => distanceKm >= minDistanceKm;
+
   /// 历史列表用的简短副标题
-  String get durationLabel {
-    final h = movingSeconds ~/ 3600;
-    final m = (movingSeconds % 3600) ~/ 60;
-    final s = movingSeconds % 60;
+  String get durationLabel => formatDuration(movingSeconds);
+
+  /// 统一的时长文案（mm:ss / h:mm:ss），合并确认框也用它展示合计时长。
+  static String formatDuration(int seconds) {
+    final h = seconds ~/ 3600;
+    final m = (seconds % 3600) ~/ 60;
+    final s = seconds % 60;
     String two(int v) => v.toString().padLeft(2, '0');
     return h > 0 ? '$h:${two(m)}:${two(s)}' : '${two(m)}:${two(s)}';
   }

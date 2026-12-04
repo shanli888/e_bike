@@ -1,21 +1,34 @@
 import 'dart:math' as math;
-import 'dart:typed_data';
 import 'dart:ui' show FontFeature, ImageFilter;
 
 import 'package:flutter/material.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../models/ride_record.dart';
+import '../services/gpx_file_picker.dart';
+import '../services/gpx_service.dart';
+import '../services/ride_merge_service.dart';
 import '../services/ride_repository.dart';
-import '../services/tencent_static_map.dart';
+import '../services/ride_track_colors.dart';
 import '../theme/dashboard_theme.dart';
+import '../widgets/app_dialogs.dart';
+import '../widgets/ride_track_map_view.dart';
 import '../widgets/speed_elevation_chart.dart';
+
+/// 详情面板静止时占屏比例，地图可见高度即 1 - 该比例。
+const detailRestingExtent = 0.53;
 
 /// 骑行历史列表页：生涯统计 + 每次骑行卡片，点击进入详情。
 class RideHistoryScreen extends StatefulWidget {
-  const RideHistoryScreen({super.key, required this.repository});
+  const RideHistoryScreen({
+    super.key,
+    required this.repository,
+    this.gpxPicker = const GpxPlatformFilePicker(),
+    this.enableNavigation = false,
+  });
 
   final RideRepository repository;
+  final GpxFilePicker gpxPicker;
+  final bool enableNavigation;
 
   @override
   State<RideHistoryScreen> createState() => _RideHistoryScreenState();
@@ -25,6 +38,11 @@ class _RideHistoryScreenState extends State<RideHistoryScreen> {
   List<RideSession> _rides = const [];
   ({int count, double distanceKm, double ascentM})? _totals;
   bool _loading = true;
+  // 同一时刻只允许一张卡片露出删除按钮，避免误触。
+  String? _openRideId;
+  // 合并模式：选择多段骑行，按时间顺序生成一条新记录。
+  bool _selecting = false;
+  final Set<String> _selectedIds = <String>{};
 
   @override
   void initState() {
@@ -48,14 +66,50 @@ class _RideHistoryScreenState extends State<RideHistoryScreen> {
     return Scaffold(
       backgroundColor: DashColors.bg,
       appBar: AppBar(
-        title: const Text('骑行记录'),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.refresh),
-            onPressed: _load,
-            tooltip: '刷新',
-          ),
-        ],
+        leading: _selecting
+            ? IconButton(
+                key: const ValueKey('merge-exit'),
+                icon: const Icon(Icons.close),
+                tooltip: '退出选择',
+                onPressed: _exitSelection,
+              )
+            : null,
+        title: Text(_selecting ? '已选择 ${_selectedIds.length} 段' : '骑行记录'),
+        actions: _selecting
+            ? [
+                IconButton(
+                  key: const ValueKey('merge-select-all'),
+                  icon: const Icon(Icons.select_all),
+                  tooltip: '全选 / 取消全选',
+                  onPressed: _toggleSelectAll,
+                ),
+                IconButton(
+                  key: const ValueKey('merge-confirm'),
+                  icon: const Icon(Icons.merge_type),
+                  tooltip: '合并所选骑行',
+                  onPressed:
+                      _selectedIds.length >= 2 ? _confirmMerge : null,
+                ),
+              ]
+            : [
+                IconButton(
+                  key: const ValueKey('merge-entry'),
+                  icon: const Icon(Icons.merge_type),
+                  onPressed: _enterSelection,
+                  tooltip: '合并骑行',
+                ),
+                IconButton(
+                  key: const ValueKey('gpx-import-button'),
+                  icon: const Icon(Icons.file_upload),
+                  onPressed: _importGpx,
+                  tooltip: '导入 GPX',
+                ),
+                IconButton(
+                  icon: const Icon(Icons.refresh),
+                  onPressed: _load,
+                  tooltip: '刷新',
+                ),
+              ],
       ),
       body: _loading
           ? const Center(
@@ -70,6 +124,23 @@ class _RideHistoryScreenState extends State<RideHistoryScreen> {
                     children: [
                       _summaryStrip(),
                       const SizedBox(height: 12),
+                      if (_selecting) ...[
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 12, vertical: 10),
+                          decoration: BoxDecoration(
+                            color: DashColors.card,
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: DashColors.line),
+                          ),
+                          child: const Text(
+                            '选择至少 2 段骑行，按时间顺序合并数据与轨迹',
+                            style:
+                                TextStyle(color: DashColors.muted, fontSize: 12),
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                      ],
                       Text(
                         '全部骑行（${_rides.length}）',
                         style: const TextStyle(
@@ -78,11 +149,159 @@ class _RideHistoryScreenState extends State<RideHistoryScreen> {
                             letterSpacing: 1),
                       ),
                       const SizedBox(height: 6),
-                      ..._rides.map((r) => _rideCard(r)),
+                      ..._rides.map(
+                          (r) => _selecting ? _selectionCard(r) : _rideCard(r)),
                     ],
                   ),
                 ),
     );
+  }
+
+  void _enterSelection() {
+    if (!mounted) return;
+    setState(() {
+      _selecting = true;
+      _selectedIds.clear();
+      _openRideId = null;
+    });
+  }
+
+  void _exitSelection() {
+    if (!mounted) return;
+    setState(() {
+      _selecting = false;
+      _selectedIds.clear();
+    });
+  }
+
+  void _toggleSelectAll() {
+    if (!mounted) return;
+    setState(() {
+      if (_selectedIds.length == _rides.length) {
+        _selectedIds.clear();
+      } else {
+        _selectedIds.addAll(_rides.map((r) => r.id));
+      }
+    });
+  }
+
+  void _toggleSelected(String id) {
+    if (!mounted) return;
+    setState(() {
+      if (!_selectedIds.remove(id)) _selectedIds.add(id);
+    });
+  }
+
+  Widget _selectionCard(RideSession r) {
+    final selected = _selectedIds.contains(r.id);
+    return InkWell(
+      key: ValueKey('merge-select-${r.id}'),
+      onTap: () => _toggleSelected(r.id),
+      child: _cardContainer(
+        r,
+        color: selected
+            ? DashColors.green.withValues(alpha: 0.12)
+            : DashColors.card,
+        borderColor: selected ? DashColors.green : DashColors.line,
+        child: Row(
+          children: [
+            IgnorePointer(
+              child: Checkbox(
+                key: ValueKey('merge-check-${r.id}'),
+                value: selected,
+                activeColor: DashColors.green,
+                onChanged: (_) {},
+              ),
+            ),
+            const SizedBox(width: 2),
+            Expanded(child: _cardContent(r)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 合并前确认：可改名，明确告知原记录会保留。
+  Future<void> _confirmMerge() async {
+    final selected = _rides.where((r) => _selectedIds.contains(r.id)).toList();
+    if (selected.length < 2) return;
+    final count = selected.length;
+    final controller = TextEditingController(text: '合并骑行（$count 段）');
+    var totalKm = 0.0;
+    var totalMoving = 0;
+    for (final r in selected) {
+      totalKm += r.distanceKm;
+      totalMoving += r.movingSeconds;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: DashColors.card,
+        title: const Text('合并骑行记录',
+            style: TextStyle(color: DashColors.txt, fontSize: 17)),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '将 $count 段骑行合并为一条新记录，'
+                '轨迹按时间顺序首尾相接。',
+                style: const TextStyle(color: DashColors.txt, fontSize: 13),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '合计 ${totalKm.toStringAsFixed(2)} km · '
+                '${RideSession.formatDuration(totalMoving)}',
+                style: const TextStyle(color: DashColors.muted, fontSize: 12),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const ValueKey('merge-name-field'),
+                controller: controller,
+                maxLength: 40,
+                decoration: const InputDecoration(
+                  labelText: '新记录名称',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                '原来的 $count 段记录会保留，不会删除。',
+                style: const TextStyle(color: DashColors.green, fontSize: 12),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('merge-cancel'),
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('merge-dialog-confirm'),
+            style: FilledButton.styleFrom(backgroundColor: DashColors.green),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('合并'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      // 只新增合并记录，原记录原样保留；失败时也不会影响原数据。
+      const service = RideMergeService();
+      final merged = service.merge(selected, name: controller.text);
+      await widget.repository.save(merged);
+      _exitSelection();
+      await _load();
+      if (mounted) {
+        showAppToast(context, '已生成合并记录，原记录已保留');
+      }
+    } catch (e) {
+      if (mounted) showAppToast(context, '合并失败：$e', error: true);
+    }
   }
 
   Widget _empty() {
@@ -140,78 +359,253 @@ class _RideHistoryScreenState extends State<RideHistoryScreen> {
   }
 
   Widget _rideCard(RideSession r) {
-    return GestureDetector(
-      onTap: () => Navigator.of(context).push(
-        MaterialPageRoute(builder: (_) => RideDetailScreen(ride: r)),
+    return _SwipeDeleteCard(
+      key: ValueKey('swipe-${r.id}'),
+      isOpen: _openRideId == r.id,
+      deleteKey: ValueKey('delete-${r.id}'),
+      onOpenChanged: (open) {
+        if (!mounted) return;
+        setState(() => _openRideId = open ? r.id : null);
+      },
+      onTap: () async {
+        final selected = await Navigator.of(context).push<RideSession>(
+          MaterialPageRoute(
+            builder: (_) => RideDetailScreen(
+              ride: r,
+              enableNavigation: widget.enableNavigation,
+            ),
+          ),
+        );
+        if (mounted && selected != null) {
+          Navigator.of(context).pop(selected);
+        }
+      },
+      onDelete: () => _confirmDelete(r),
+      child: _cardContainer(r, child: _cardContent(r)),
+    );
+  }
+
+  Widget _cardContainer(RideSession r,
+      {required Widget child, Color? color, Color? borderColor}) {
+    return Container(
+      key: ValueKey('ride-card-${r.id}'),
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: color ?? DashColors.card,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: borderColor ?? DashColors.line),
       ),
-      child: Container(
-        key: ValueKey('ride-card-${r.id}'),
-        margin: const EdgeInsets.only(bottom: 6),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        decoration: BoxDecoration(
-          color: DashColors.card,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: DashColors.line),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+      child: child,
+    );
+  }
+
+  /// 卡片内容（标题行 + 四项指标），普通模式与多选模式共用。
+  Widget _cardContent(RideSession r) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
           children: [
-            Row(
-              children: [
-                const Icon(Icons.pedal_bike, color: DashColors.green, size: 16),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Row(
-                    children: [
-                      Flexible(
-                        child: Text(r.name,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                                color: DashColors.txt,
-                                fontSize: 14,
-                                fontWeight: FontWeight.w600)),
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        '${r.startTime.month}/${r.startTime.day} '
-                        '${_two(r.startTime.hour)}:${_two(r.startTime.minute)}',
+            const Icon(Icons.pedal_bike, color: DashColors.green, size: 16),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Row(
+                children: [
+                  Flexible(
+                    child: Text(r.name,
+                        overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
-                            color: DashColors.muted, fontSize: 10),
-                      ),
-                    ],
+                            color: DashColors.txt,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600)),
                   ),
-                ),
-                const SizedBox(width: 2),
-                // IconButton 的最小点击区会把标题行撑到 40px；这里用
-                // 固定 22px 的 InkWell 保留点击语义，让卡片更紧凑。
-                SizedBox(
-                  width: 22,
-                  height: 22,
-                  child: InkWell(
-                    key: ValueKey('delete-${r.id}'),
-                    borderRadius: BorderRadius.circular(6),
-                    onTap: () => _confirmDelete(r),
-                    child: const Icon(Icons.delete_outline,
-                        color: DashColors.red, size: 18),
+                  const SizedBox(width: 6),
+                  Text(
+                    '${r.startTime.month}/${r.startTime.day} '
+                    '${_two(r.startTime.hour)}:${_two(r.startTime.minute)}',
+                    style: const TextStyle(
+                        color: DashColors.muted, fontSize: 10),
                   ),
-                ),
-                const Icon(Icons.chevron_right,
-                    color: DashColors.muted, size: 16),
-              ],
+                ],
+              ),
             ),
-            const SizedBox(height: 6),
-            Row(
-              children: [
-                _cell('距离', r.distanceKm.toStringAsFixed(2), 'km'),
-                _cell('时长', r.durationLabel, ''),
-                _cell('均速', r.avgSpeedKmh.toStringAsFixed(1), ''),
-                _cell('爬升', r.ascentM.toStringAsFixed(0), 'm'),
-              ],
-            ),
+            const Icon(Icons.chevron_right,
+                color: DashColors.muted, size: 16),
           ],
         ),
+        const SizedBox(height: 6),
+        Row(
+          children: [
+            _cell('距离', r.distanceKm.toStringAsFixed(2), 'km'),
+            _cell('时长', r.durationLabel, ''),
+            _cell('均速', r.avgSpeedKmh.toStringAsFixed(1), ''),
+            _cell('爬升', r.ascentM.toStringAsFixed(0), 'm'),
+          ],
+        ),
+      ],
+    );
+  }
+
+  /// 导入 GPX：先解析预览，用户确认坐标基准后批量入库。
+  Future<void> _importGpx() async {
+    GpxPickedFile picked;
+    try {
+      final result = await widget.gpxPicker.pickGpx();
+      if (result == null || !mounted) return;
+      picked = result;
+    } on GpxFileException catch (e) {
+      if (mounted) showAppToast(context, e.message, error: true);
+      return;
+    }
+
+    final service = GpxService();
+    final parsed = <GpxCoordinateMode, GpxParseResult>{};
+    for (final mode in GpxCoordinateMode.values) {
+      try {
+        parsed[mode] = service.parse(
+          picked.content,
+          mode: mode,
+          fallbackName: picked.name,
+          includeShortTracks: widget.enableNavigation,
+        );
+      } on FormatException {
+        // 一种坐标系解析失败不影响另一种；下面统一校验。
+      }
+    }
+    if (!mounted) return;
+    if (parsed.isEmpty) {
+      showAppToast(context, '文件不是有效的 GPX 或没有可用轨迹', error: true);
+      return;
+    }
+
+    var mode = parsed.keys.first;
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setState) {
+          final result = parsed[mode]!;
+          final eligible =
+              result.rides.where((ride) => ride.isWorthRecording).length;
+          final skipped = result.skipped + result.rides.length - eligible;
+          return AlertDialog(
+            backgroundColor: DashColors.card,
+            title: const Text('导入 GPX',
+                style: TextStyle(color: DashColors.txt, fontSize: 17)),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(picked.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                        color: DashColors.txt, fontSize: 14)),
+                const SizedBox(height: 10),
+                Text(
+                  '可导入 $eligible 条骑行'
+                  '${skipped > 0 ? '，$skipped 条未达到入库条件' : ''}',
+                  style: const TextStyle(
+                      color: DashColors.muted, fontSize: 13),
+                ),
+                if (result.timeSynthesized)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Text(
+                      '文件不含时间（路书导出），已按 '
+                      '${GpxService.synthesizedSpeedKmh.toStringAsFixed(0)} km/h 估算时长与均速',
+                      style: const TextStyle(
+                          color: DashColors.orange, fontSize: 12),
+                    ),
+                  ),
+                const SizedBox(height: 12),
+                const Text('文件坐标系',
+                    style: TextStyle(color: DashColors.muted, fontSize: 12)),
+                const SizedBox(height: 4),
+                DropdownButton<GpxCoordinateMode>(
+                  key: const ValueKey('gpx-coordinate-mode'),
+                  value: mode,
+                  dropdownColor: DashColors.card2,
+                  isExpanded: true,
+                  onChanged: (v) {
+                    if (v != null && parsed.containsKey(v)) setState(() => mode = v);
+                  },
+                  items: const [
+                    DropdownMenuItem(
+                      value: GpxCoordinateMode.wgs84,
+                      child: Text('WGS-84（标准 GPX）',
+                          style: TextStyle(color: DashColors.txt, fontSize: 13)),
+                    ),
+                    DropdownMenuItem(
+                      value: GpxCoordinateMode.gcj02,
+                      child: Text('GCJ-02（国内地图导出）',
+                          style: TextStyle(color: DashColors.txt, fontSize: 13)),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                key: const ValueKey('gpx-import-cancel'),
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('取消'),
+              ),
+              if (widget.enableNavigation && result.rides.isNotEmpty)
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop('navigate'),
+                  child: const Text('导航路书'),
+                ),
+              FilledButton(
+                key: const ValueKey('gpx-import-confirm'),
+                style: FilledButton.styleFrom(backgroundColor: DashColors.green),
+                onPressed: () => Navigator.of(ctx).pop('save'),
+                child: const Text('导入'),
+              ),
+            ],
+          );
+        },
       ),
     );
+    if (action == null || !mounted) return;
+
+    final rides = parsed[mode]!.rides;
+    if (action == 'navigate') {
+      final selected = rides.length == 1
+          ? rides.single
+          : await showDialog<RideSession>(
+              context: context,
+              builder: (ctx) => SimpleDialog(
+                title: const Text('选择要导航的轨迹'),
+                children: [
+                  for (final ride in rides)
+                    SimpleDialogOption(
+                      onPressed: () => Navigator.of(ctx).pop(ride),
+                      child: Text(ride.name),
+                    ),
+                ],
+              ),
+            );
+      if (mounted && selected != null) Navigator.of(context).pop(selected);
+      return;
+    }
+    final eligible = rides.where((ride) => ride.isWorthRecording).toList();
+    if (eligible.isEmpty) {
+      showAppToast(context, '没有符合要求的骑行（需 ≥1 km）',
+          warning: true);
+      return;
+    }
+    try {
+      for (final ride in eligible) {
+        await widget.repository.save(ride);
+      }
+      await _load();
+      if (mounted) {
+        showAppToast(context, '已导入 ${eligible.length} 条骑行记录');
+      }
+    } catch (e) {
+      if (mounted) showAppToast(context, '导入失败：$e', error: true);
+    }
   }
 
   /// 删除前二次确认，避免误触丢失骑行数据。
@@ -243,6 +637,7 @@ class _RideHistoryScreenState extends State<RideHistoryScreen> {
     );
     if (confirmed != true || !mounted) return;
     await widget.repository.delete(ride.id);
+    _openRideId = null;
     await _load();
   }
 
@@ -295,21 +690,206 @@ class _RideHistoryScreenState extends State<RideHistoryScreen> {
   static String _two(int v) => v.toString().padLeft(2, '0');
 }
 
+/// 左滑卡片露出删除按钮的列表项。
+/// 手指跟随拖动、松手吸附；删除按钮始终需要再点一次才会触发确认弹窗。
+class _SwipeDeleteCard extends StatefulWidget {
+  const _SwipeDeleteCard({
+    super.key,
+    required this.isOpen,
+    required this.deleteKey,
+    required this.onOpenChanged,
+    required this.onTap,
+    required this.onDelete,
+    required this.child,
+  });
+
+  final bool isOpen;
+  final Key deleteKey;
+  final ValueChanged<bool> onOpenChanged;
+  final VoidCallback onTap;
+  final VoidCallback onDelete;
+  final Widget child;
+
+  @override
+  State<_SwipeDeleteCard> createState() => _SwipeDeleteCardState();
+}
+
+class _SwipeDeleteCardState extends State<_SwipeDeleteCard>
+    with SingleTickerProviderStateMixin {
+  static const _revealWidth = 80.0;
+  static const _flingVelocity = 400.0;
+
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 180),
+    value: widget.isOpen ? 1 : 0,
+  );
+  double _dragStart = 0;
+
+  @override
+  void didUpdateWidget(covariant _SwipeDeleteCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.isOpen == oldWidget.isOpen) return;
+    // 其他卡片展开时，当前卡片自动收起。
+    _controller.animateTo(
+      widget.isOpen ? 1 : 0,
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOut,
+    );
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _onDragStart(DragStartDetails details) {
+    _dragStart = _revealWidth * _controller.value;
+  }
+
+  void _onDragUpdate(DragUpdateDetails details) {
+    // 左滑 dx 为负，取反后作为展开位移；已展开时向右拖动可收起。
+    _controller.value =
+        ((_dragStart - details.delta.dx) / _revealWidth).clamp(0.0, 1.0);
+  }
+
+  void _onDragEnd(DragEndDetails details) {
+    final velocity = details.primaryVelocity ?? 0;
+    final open = velocity < -_flingVelocity
+        ? true
+        : velocity > _flingVelocity
+            ? false
+            : _controller.value >= 0.5;
+    _settle(open);
+  }
+
+  void _settle(bool open) {
+    _controller.animateTo(
+      open ? 1 : 0,
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOut,
+    );
+    if (widget.isOpen != open) widget.onOpenChanged(open);
+  }
+
+  void _onTap() {
+    // 展开状态下点卡片先收起，避免误入详情页。
+    if (_controller.value > 0.5) {
+      _settle(false);
+      return;
+    }
+    widget.onTap();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(14),
+      child: Stack(
+        children: [
+          // 卡片本身不平移，避免窄屏上把标题截掉；手势只挂在卡片上。
+          GestureDetector(
+            onHorizontalDragStart: _onDragStart,
+            onHorizontalDragUpdate: _onDragUpdate,
+            onHorizontalDragEnd: _onDragEnd,
+            onTap: _onTap,
+            child: SizedBox(width: double.infinity, child: widget.child),
+          ),
+          // 删除面板初始停在卡片右侧之外（会被 ClipRRect 裁掉），
+          // 左滑时滑入卡片右缘。bottom 6 留给卡片自带的列表间距，
+          // 避免卡片底部露出一条红色。
+          Positioned(
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 6,
+            child: AnimatedBuilder(
+              animation: _controller,
+              builder: (context, child) => Transform.translate(
+                offset: Offset(_revealWidth * (1 - _controller.value), 0),
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  widthFactor: 1,
+                  child: child,
+                ),
+              ),
+              child: _deletePanel(),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _deletePanel() {
+    return SizedBox(
+      width: _revealWidth,
+      child: ColoredBox(
+        color: DashColors.red,
+        child: InkWell(
+          key: widget.deleteKey,
+          onTap: widget.onDelete,
+          child: const Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(Icons.delete_outline, color: DashColors.bg, size: 22),
+              SizedBox(height: 2),
+              Text('删除',
+                  style: TextStyle(color: DashColors.bg, fontSize: 12)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// 骑行详情页：汇总指标、曲线和轨迹地图。
 class RideDetailScreen extends StatefulWidget {
-  const RideDetailScreen({super.key, required this.ride, this.loadMap});
+  const RideDetailScreen({
+    super.key,
+    required this.ride,
+    this.mapBuilder,
+    this.gpxPicker = const GpxPlatformFilePicker(),
+    this.enableNavigation = false,
+  });
 
   final RideSession ride;
-  final Future<Uint8List> Function(Uri)? loadMap;
+
+  /// 轨迹地图构建器，测试时注入假实现避免创建 PlatformView。
+  final RideTrackMapBuilder? mapBuilder;
+  final GpxFilePicker gpxPicker;
+  final bool enableNavigation;
 
   @override
   State<RideDetailScreen> createState() => _RideDetailScreenState();
 }
 
 class _RideDetailScreenState extends State<RideDetailScreen> {
+  /// true = 腾讯原生地图，false = 本地网格轨迹（不联网）。
   bool _showOnlineMap = true;
-  Uri? _mapUri;
-  Future<Uint8List>? _mapImage;
+
+  Future<void> _exportGpx() async {
+    final ride = widget.ride;
+    final name = ride.name.trim().isEmpty ? '骑行' : ride.name;
+    final date = ride.startTime;
+    String two(int v) => v.toString().padLeft(2, '0');
+    final suggested = '${name}_${date.year}${two(date.month)}${two(date.day)}'
+        '_${two(date.hour)}${two(date.minute)}.gpx';
+    try {
+      final saved = await widget.gpxPicker.saveGpx(
+        suggested,
+        GpxService().export(ride),
+      );
+      if (!mounted) return;
+      if (saved) {
+        showAppToast(context, 'GPX 已导出：$suggested');
+      }
+    } on GpxFileException catch (e) {
+      if (mounted) showAppToast(context, e.message, error: true);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -329,14 +909,43 @@ class _RideDetailScreenState extends State<RideDetailScreen> {
               Positioned(
                 top: topInset + 8,
                 left: 16,
-                child: IconButton.filled(
-                  style: IconButton.styleFrom(
-                    backgroundColor: DashColors.card,
-                    foregroundColor: DashColors.txt,
-                  ),
-                  icon: const BackButtonIcon(),
-                  tooltip: MaterialLocalizations.of(context).backButtonTooltip,
-                  onPressed: () => Navigator.maybePop(context),
+                child: Row(
+                  children: [
+                    IconButton.filled(
+                      style: IconButton.styleFrom(
+                        backgroundColor: DashColors.card.withValues(alpha: 0.55),
+                        foregroundColor: DashColors.txt,
+                      ),
+                      icon: const BackButtonIcon(),
+                      tooltip: MaterialLocalizations.of(context)
+                          .backButtonTooltip,
+                      onPressed: () => Navigator.maybePop(context),
+                    ),
+                    const SizedBox(width: 8),
+                    IconButton.filled(
+                      key: const ValueKey('gpx-export-button'),
+                      style: IconButton.styleFrom(
+                        backgroundColor: DashColors.card.withValues(alpha: 0.55),
+                        foregroundColor: DashColors.txt,
+                      ),
+                      icon: const Icon(Icons.file_download, size: 20),
+                      tooltip: '导出 GPX',
+                      onPressed: _exportGpx,
+                    ),
+                    if (widget.enableNavigation && ride.points.length >= 2) ...[
+                      const SizedBox(width: 8),
+                      IconButton.filled(
+                        key: const ValueKey('navigate-track-button'),
+                        style: IconButton.styleFrom(
+                          backgroundColor: DashColors.card.withValues(alpha: 0.55),
+                          foregroundColor: DashColors.txt,
+                        ),
+                        icon: const Icon(Icons.navigation_outlined, size: 20),
+                        tooltip: '沿轨迹导航',
+                        onPressed: () => Navigator.of(context).pop(ride),
+                      ),
+                    ],
+                  ],
                 ),
               ),
             ],
@@ -352,7 +961,7 @@ class _RideDetailScreenState extends State<RideDetailScreen> {
     double topInset,
     double bottomInset,
   ) {
-    const restingExtent = 0.53;
+    const restingExtent = detailRestingExtent;
     const handleHeight = 26.0;
     const corners = BorderRadius.vertical(top: Radius.circular(30));
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
@@ -520,24 +1129,53 @@ class _RideDetailScreenState extends State<RideDetailScreen> {
   }
 
   Widget _trackMap(RideSession ride, double topInset, Size size) {
-    return ColoredBox(
+    final hasTrack = ride.points.length >= 2;
+    // 详情面板静止时占屏 0.53，地图实际露出的高度就是剩下的部分。
+    final mapHeight = size.height * (1 - detailRestingExtent);
+    return Stack(
       key: const ValueKey('ride-track-map'),
-      color: const Color(0xFF0E1626),
-      child: ride.points.length < 2
-          ? const Align(
-              alignment: Alignment(0, -0.5),
-              child: Text('本次无轨迹点', style: TextStyle(color: DashColors.muted)))
-          : _showOnlineMap
-              ? _onlineMap(ride.points, topInset, size)
-              : _gridMap(ride.points, topInset),
+      fit: StackFit.expand,
+      children: [
+        const ColoredBox(color: Color(0xFF0E1626)),
+        if (!hasTrack)
+          const Align(
+            alignment: Alignment(0, -0.5),
+            child: Text('本次无轨迹点',
+                style: TextStyle(color: DashColors.muted)),
+          )
+        else if (_showOnlineMap)
+          // 原生地图只铺满可见区域：被详情面板盖住的下半屏不渲染，
+          // 相机也按这块区域取景，轨迹不会被面板压住。
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: mapHeight,
+            child: RideTrackMapView(
+              points: ride.points,
+              mapBuilder: widget.mapBuilder,
+            ),
+          )
+        else
+          Positioned.fill(child: _gridMap(ride.points, topInset)),
+        if (hasTrack)
+          Positioned(
+            top: topInset + 8,
+            right: 12,
+            child: _mapLayerToggle(
+              showingMap: _showOnlineMap,
+              onPressed: () =>
+                  setState(() => _showOnlineMap = !_showOnlineMap),
+            ),
+          ),
+      ],
     );
   }
 
-  Widget _gridMap(List<RidePoint> points, double topInset,
-      {bool loading = false, bool failed = false}) {
+  /// 本地自绘网格轨迹：不联网、不需要 Key，作为地图不可用时的回退视图。
+  Widget _gridMap(List<RidePoint> points, double topInset) {
     return Stack(
       children: [
-        // 网格底图 + 轨迹均由本地自绘，不依赖任何地图 SDK / key / 网络瓦片。
         Positioned.fill(
           child: CustomPaint(
             key: const ValueKey('ride-track-grid'),
@@ -550,111 +1188,39 @@ class _RideDetailScreenState extends State<RideDetailScreen> {
           child: const Text('N ↑',
               style: TextStyle(color: DashColors.muted, fontSize: 11)),
         ),
-        Positioned(
-          right: 20,
-          top: topInset + 86,
-          child: const Text('简略网格轨迹 · 非导航地图',
-              style: TextStyle(color: DashColors.muted, fontSize: 11)),
-        ),
-        Positioned(
-          right: 12,
-          top: topInset + 8,
-          child: loading
-              ? const SizedBox.shrink()
-              : _mapLabelButton(
-                  onPressed: () => setState(() {
-                    if (failed) _mapImage = null;
-                    _showOnlineMap = true;
-                  }),
-                  label: failed ? '重试腾讯地图' : '显示腾讯地图',
-                ),
-        ),
       ],
     );
   }
 
-  Widget _onlineMap(List<RidePoint> points, double topInset, Size size) {
-    final mapHeight = size.height * 0.5;
-    final scale = 640 / math.max(size.width, mapHeight);
-    final uri = TencentStaticMap.forRide(
-      points,
-      width: math.max(1, (size.width * scale).round()),
-      height: math.max(1, (mapHeight * scale).round()),
-    );
-    if (_mapUri != uri || _mapImage == null) {
-      _mapUri = uri;
-      _mapImage = (widget.loadMap ?? TencentStaticMapCache.shared.load)(uri);
-    }
-    return FutureBuilder<Uint8List>(
-      key: ValueKey(uri),
-      future: _mapImage,
-      builder: (context, snapshot) {
-        if (snapshot.connectionState != ConnectionState.done ||
-            !snapshot.hasData) {
-          return _gridMap(points, topInset,
-              loading: snapshot.connectionState != ConnectionState.done,
-              failed: snapshot.hasError);
-        }
-        return _mapImageView(snapshot.requireData, topInset, mapHeight);
-      },
-    );
-  }
-
-  Widget _mapImageView(Uint8List bytes, double topInset, double mapHeight) {
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        Positioned(
-          top: 0,
-          left: 0,
-          right: 0,
-          height: mapHeight,
-          child: Image.memory(
-            bytes,
-            key: const ValueKey('ride-tencent-map'),
-            fit: BoxFit.fill,
-          ),
-        ),
-        Positioned(
-          top: topInset + 8,
-          right: 12,
-          child: _mapLabelButton(
-            onPressed: () => setState(() => _showOnlineMap = false),
-            label: '网格轨迹',
-          ),
-        ),
-        Positioned(
-          top: topInset + 54,
-          right: 12,
-          child: _mapLabelButton(
-            onPressed: () => launchUrl(Uri.https('lbs.qq.com', '/')),
-            label: TencentStaticMap.attribution,
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _mapLabelButton({
-    required String label,
+  /// 右上角图层按钮：一键在腾讯原生地图与本地网格之间切换。
+  /// 只保留图标，避免文字在窄屏上压占地图；语义通过 Tooltip 暴露。
+  Widget _mapLayerToggle({
+    required bool showingMap,
     required VoidCallback onPressed,
   }) {
-    return TextButton(
-      style: TextButton.styleFrom(
-        foregroundColor: const Color(0xFF263746),
-        padding: EdgeInsets.zero,
-        minimumSize: const Size(44, 44),
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      ),
-      onPressed: onPressed,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(4),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
-          child: Text(label, style: const TextStyle(fontSize: 11)),
+    return Tooltip(
+      message: showingMap ? '切换到简化网格轨迹' : '显示腾讯地图底图',
+      child: Material(
+        color: Colors.white,
+        elevation: 2,
+        shadowColor: const Color(0x33000000),
+        borderRadius: BorderRadius.circular(9),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          key: const ValueKey('map-layer-toggle'),
+          borderRadius: BorderRadius.circular(9),
+          onTap: onPressed,
+          child: SizedBox(
+            width: 40,
+            height: 40,
+            child: Icon(
+              // 实心=正在显示地图详情，空心=当前是简化网格。
+              // 不用 layers_clear：小尺寸下的斜杠容易被误读成静音。
+              showingMap ? Icons.layers : Icons.layers_outlined,
+              size: 22,
+              color: const Color(0xFF263746),
+            ),
+          ),
         ),
       ),
     );
@@ -770,12 +1336,18 @@ class _TrackPainter extends CustomPainter {
     }
     const pad = 26.0;
     final drawW = size.width - pad * 2;
-    final routeTop = math.min(topInset + 88, size.height * 0.28);
-    final routeBottom = size.height * 0.47;
-    final drawH = routeBottom - routeTop;
-    final scale = drawW < drawH ? drawW / span : drawH / span;
+    // 地图实际可见高度（详情面板挡住下半屏），轨迹只画在这块区域内。
+    final routeBottom = size.height * (1 - detailRestingExtent);
+    // 顶部给按钮让出空间，底部不贴着面板。
+    final routeTop = math.min(topInset + 52, routeBottom * 0.2);
+    final drawH = routeBottom - routeTop - 12;
+    // 留一点余量：轨迹不贴边，发光描边不会被裁，视觉上也更居中。
+    const fitRatio = 0.82;
+    final scale = (drawW < drawH ? drawW / span : drawH / span) * fitRatio;
     final offX = (size.width - spanX * scale) / 2;
-    final offY = routeTop + (drawH - spanY * scale) / 2;
+    // 轨迹中心对齐可见地图区中心，略下移给顶部按钮让位。
+    final centerY = routeBottom / 2 + 10;
+    final offY = centerY - spanY * scale / 2;
 
     // 先画简略网格底图（视野覆盖整块画布，随轨迹范围自适应步长）。
     _drawGrid(canvas, size, minLat, maxLat, minLon, cosLat, scale, offX, offY);
@@ -785,45 +1357,98 @@ class _TrackPainter extends CustomPainter {
           offY + (maxLat - p.lat) * scale,
         );
 
-    final path = Path()
-      ..moveTo(toOffset(points.first).dx, toOffset(points.first).dy);
-    for (final p in points.skip(1)) {
-      final o = toOffset(p);
-      path.lineTo(o.dx, o.dy);
+    final offsets = [for (final p in points) toOffset(p)];
+    final buckets = RideTrackColors.buckets(points);
+    // 与腾讯地图使用同一套相对速度分色。逐段绘制并用圆头端点，
+    // 相邻段之间不会出现缝隙；外发光同样跟随该段颜色。
+    for (var i = 0; i < offsets.length - 1; i++) {
+      // 合并记录里的段间断点：两段各自成线，不画跨越空白的假轨迹。
+      if (points[i + 1].gapBefore) continue;
+      final color = RideTrackColors.colorFor(buckets[i]);
+      canvas.drawLine(
+        offsets[i],
+        offsets[i + 1],
+        Paint()
+          ..strokeWidth = 5
+          ..strokeCap = StrokeCap.round
+          ..color = color.withValues(alpha: 0.16),
+      );
+      canvas.drawLine(
+        offsets[i],
+        offsets[i + 1],
+        Paint()
+          ..strokeWidth = 2.6
+          ..strokeCap = StrokeCap.round
+          ..color = color,
+      );
     }
 
-    // 外发光底层
-    canvas.drawPath(
-      path,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 9
-        ..strokeCap = StrokeCap.round
-        ..color = DashColors.green.withValues(alpha: 0.14),
-    );
-    canvas.drawPath(
-      path,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.6
-        ..strokeCap = StrokeCap.round
-        ..color = DashColors.green,
-    );
+    // 每段的起终点：合并记录会出现多个起点/终点。
+    final startPaint = Paint()..color = DashColors.green;
+    final endPaint = Paint()..color = const Color(0xFFFF4D5E);
+    canvas.drawCircle(offsets.first, 5, startPaint);
+    for (var i = 0; i < points.length; i++) {
+      if (points[i].gapBefore) canvas.drawCircle(offsets[i], 5, startPaint);
+      if (i > 0 && points[i].gapBefore) {
+        canvas.drawCircle(offsets[i - 1], 5, endPaint);
+      }
+    }
+    canvas.drawCircle(offsets.last, 5, endPaint);
 
-    // 起终点
-    final start = toOffset(points.first);
-    final end = toOffset(points.last);
-    canvas.drawCircle(start, 5, Paint()..color = DashColors.green);
-    canvas.drawCircle(end, 5, Paint()..color = const Color(0xFFFF4D5E));
+    _drawScaleBar(canvas, size, scale, routeBottom);
   }
 
-  /// 自绘经纬度参考网格：按视野跨度取 1/2/5×10^n 的整齐步长，
-  /// 让画布上大约出现 4~8 条线。不绘制任何真实地理要素。
+  /// 按当前缩放画比例尺：长度正好等于一格网格对应的地面距离，
+  /// 画在可见地图区域右下角，不遮挡左侧轨迹。
+  void _drawScaleBar(
+      Canvas canvas, Size size, double scale, double routeBottom) {
+    if (scale <= 0 || !scale.isFinite) return;
+    // 等距投影下横纵同尺度：1 像素 ≈ 110540/scale 米（按纬度方向）。
+    final metersPerPixel = 110540 / scale;
+    final meters = _gridStepMeters(scale, size.width);
+    if (meters <= 0 || !meters.isFinite) return;
+    final barPx = meters / metersPerPixel;
+    if (barPx <= 0 || barPx > size.width - 40) return;
+
+    final x = size.width - 20 - barPx;
+    final y = routeBottom - 18;
+    final paint = Paint()
+      ..color = DashColors.muted
+      ..strokeWidth = 1.4;
+    canvas
+      ..drawLine(Offset(x, y), Offset(x + barPx, y), paint)
+      ..drawLine(Offset(x, y - 4), Offset(x, y + 4), paint)
+      ..drawLine(Offset(x + barPx, y - 4), Offset(x + barPx, y + 4), paint);
+
+    final label = meters >= 1000
+        ? '${(meters / 1000).toStringAsFixed(meters % 1000 == 0 ? 0 : 1)} km'
+        : '${meters.round()} m';
+    final text = TextPainter(
+      text: TextSpan(
+        text: label,
+        style: const TextStyle(color: DashColors.muted, fontSize: 10),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    text.paint(canvas, Offset(x + (barPx - text.width) / 2, y - 15));
+  }
+
+  /// 网格一格的地面距离（米）：取画布宽度约 1/6 对应的实际距离，
+  /// 再规整到 1/2/5×10^n。横纵共用该值，保证每格代表相同距离。
+  double _gridStepMeters(double scale, double width) {
+    if (scale <= 0 || !scale.isFinite) return 0;
+    return _niceStep((width / 6) * 110540 / scale);
+  }
+
+  /// 自绘经纬度参考网格：横纵按同一地面步长绘制（近似正方形），
+  /// 不绘制任何真实地理要素。
   void _drawGrid(Canvas canvas, Size size, double minLat, double maxLat,
       double minLon, double cosLat, double scale, double offX, double offY) {
-    final lonStep = _niceStep((size.width / scale / cosLat) / 6);
-    final latStep = _niceStep((size.height / scale) / 6);
-    if (lonStep <= 0 || latStep <= 0) return;
+    if (cosLat <= 0) return;
+    final stepMeters = _gridStepMeters(scale, size.width);
+    if (stepMeters <= 0 || !stepMeters.isFinite) return;
+    final lonStep = stepMeters / (cosLat * 111320);
+    final latStep = stepMeters / 110540;
 
     // 画布可见范围对应的经纬度（把 offX/offY 的平移反推回地理坐标）。
     final viewMinLon = minLon - offX / (cosLat * scale);

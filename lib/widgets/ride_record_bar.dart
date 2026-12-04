@@ -177,7 +177,7 @@ class RideRecordBar extends StatelessWidget {
               ),
               SizedBox(width: 8 * scale),
               Text(
-                recording ? '移动中自动记录' : '速度低于阈值，停车自动暂停',
+                recording ? '移动中自动记录' : '测试模式：低速不自动暂停',
                 style: TextStyle(color: DashColors.muted, fontSize: 10.5 * scale),
               ),
             ],

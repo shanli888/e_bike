@@ -50,7 +50,9 @@ class RideRepository {
     final items = <RideSession>[];
     for (final f in files) {
       try {
-        items.add(RideSession.fromJsonString(await f.readAsString()));
+        final ride = RideSession.fromJsonString(await f.readAsString());
+        // 里程不足 1 km 的误触记录不进入历史列表与统计（文件本身不删除）。
+        if (ride.isWorthRecording) items.add(ride);
       } catch (_) {
         // 跳过损坏记录
       }
