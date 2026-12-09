@@ -139,6 +139,12 @@ class RideTrackingService : Service() {
     private var maxSpeedKmh = 0.0
     private var ascentM = 0.0
     private var descentM = 0.0
+    // 实时坡度：相邻有效点高差/水平距离，EMA 平滑；null 表示暂无有效数据。
+    private var slopePercent: Double? = null
+    // 高程按 25m 距离窗口取中值，避免逐点差分把 GPS 高程抖动累加成假爬升。
+    private val elevationWindow = mutableListOf<Double>()
+    private var elevationWindowDistanceM = 0.0
+    private var lastWindowAlt: Double? = null
     private var lowSpeedCount = 0
     private var statusText = "未开始"
     private val points = mutableListOf<RideTrackPoint>()
@@ -278,6 +284,7 @@ class RideTrackingService : Service() {
     fun finish(): Map<String, Any?> {
         if (state == STATE_IDLE) return stateMap()
         endTimeMs = System.currentTimeMillis()
+        commitElevationWindow()
         val result = stateMap().toMutableMap()
         result["startTimeMs"] = startTimeMs
         result["endTimeMs"] = endTimeMs
@@ -330,6 +337,8 @@ class RideTrackingService : Service() {
         maxSpeedKmh = 0.0
         ascentM = 0.0
         descentM = 0.0
+        slopePercent = null
+        resetElevationWindow()
         lowSpeedCount = 0
         statusText = "未开始"
         points.clear()
@@ -403,6 +412,9 @@ class RideTrackingService : Service() {
                     longitude = lon
                     altitude = snapshot.optDouble(KEY_LAST_ALT, 0.0)
                 }
+                // 快照没有保存未结算窗口，用恢复点重新起一个窗口。
+                resetElevationWindow()
+                seedElevation(lastLocation!!)
             }
 
             points.clear()
@@ -470,12 +482,23 @@ class RideTrackingService : Service() {
         }
 
         val prev = lastLocation
-        if (prev != null && accuracy <= 50f) {
+        if (prev == null) {
+            seedElevation(location)
+        } else if (accuracy <= 50f) {
             val meters = distanceBetween(prev, location)
-            if (meters >= 1 && meters < 200) distanceKm += meters / 1000.0
-            val dh = location.altitude - prev.altitude
-            if (abs(dh) >= 1.0) {
-                if (dh > 0) ascentM += dh else descentM -= dh
+            // 实时坡度：高差/水平距离，与 Dart 端同口径（3~200m、±100%、EMA 0.7/0.3）。
+            if (meters >= 3 && meters <= 200 &&
+                location.hasAltitude() && prev.hasAltitude()) {
+                val raw = ((location.altitude - prev.altitude) / meters * 100.0)
+                    .coerceIn(-100.0, 100.0)
+                if (raw.isFinite()) {
+                    slopePercent = if (slopePercent == null) raw
+                    else slopePercent!! * 0.7 + raw * 0.3
+                }
+            }
+            if (meters >= 1 && meters < 200) {
+                distanceKm += meters / 1000.0
+                updateElevation(location, meters)
             }
         }
         if (speedKmh > maxSpeedKmh && speedKmh < 120) maxSpeedKmh = speedKmh
@@ -514,6 +537,50 @@ class RideTrackingService : Service() {
             cos(Math.toRadians(a.latitude)) * cos(Math.toRadians(b.latitude)) *
             sin(dLon / 2) * sin(dLon / 2)
         return r * 2 * atan2(sqrt(s), sqrt(1 - s))
+    }
+
+    // ---------- 高程累计 ----------
+
+    private fun seedElevation(location: Location) {
+        if (location.hasAltitude()) elevationWindow.add(location.altitude)
+    }
+
+    private fun updateElevation(location: Location, horizontalM: Double) {
+        if (!location.hasAltitude()) return
+        val alt = location.altitude
+        if (!alt.isFinite() || horizontalM < 3.0) return
+        elevationWindow.add(alt)
+        elevationWindowDistanceM += horizontalM
+        // 稀采样时窗口至少攒 3 点，否则中值滤波退化成单点、噪声挡不住。
+        if (elevationWindowDistanceM >= 25.0 && elevationWindow.size >= 3) {
+            commitElevationWindow()
+        }
+    }
+
+    /** 结算当前窗口：取高度中值，只有相邻窗口净高差超过 1.5m 才计入。 */
+    private fun commitElevationWindow() {
+        if (elevationWindow.isEmpty()) return
+        val sorted = elevationWindow.sorted()
+        val representative = sorted[sorted.size / 2]
+        val previous = lastWindowAlt
+        if (previous == null) {
+            lastWindowAlt = representative
+        } else {
+            val dh = representative - previous
+            // 哨兵值造成的巨幅跳变：既不累计，也不更新基准。
+            if (abs(dh) <= 25.0) {
+                if (dh > 1.5) ascentM += dh else if (dh < -1.5) descentM -= dh
+                lastWindowAlt = representative
+            }
+        }
+        elevationWindow.clear()
+        elevationWindowDistanceM = 0.0
+    }
+
+    private fun resetElevationWindow() {
+        elevationWindow.clear()
+        elevationWindowDistanceM = 0.0
+        lastWindowAlt = null
     }
 
     private fun startLocationUpdates() {
@@ -657,6 +724,7 @@ class RideTrackingService : Service() {
         "maxSpeedKmh" to maxSpeedKmh,
         "ascentM" to ascentM,
         "descentM" to descentM,
+        "slopePercent" to slopePercent,
         "status" to statusText,
         "startTimeMs" to startTimeMs,
         "pointsCount" to points.size,

@@ -19,11 +19,13 @@ import 'services/br80_service.dart';
 import 'services/demo_mode_settings.dart';
 import 'services/display_mode_settings.dart';
 import 'services/gps_service.dart';
+import 'services/navigation_intent.dart';
 import 'services/ride_recorder.dart';
 import 'services/ride_repository.dart';
 import 'services/ride_time_service.dart';
 import 'services/ride_tracking_channel.dart';
 import 'services/screen_wake_lock.dart';
+import 'services/tencent_cycling_navigation.dart';
 import 'theme/dashboard_theme.dart';
 import 'widgets/navigation_map_view.dart';
 import 'widgets/app_dialogs.dart';
@@ -47,6 +49,9 @@ class _WakeLockLifecycleObserver extends WidgetsBindingObserver {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  // 微信位置等外部 geo: 调用：冷启动时主动取一次待处理的导航目标。
+  await NavigationIntentService.init();
 
   // 腾讯地图 SDK：国内应用必须先过隐私合规接口再启动。
   await TencentMapInitializer.setAgreePrivacy(true);
@@ -201,6 +206,7 @@ class _MainScreenState extends State<MainScreen> {
   _MainTab _tab = _MainTab.dashboard;
   bool _showStartupSweep = true;
   RideSession? _trackToNavigate;
+  CyclingDestination? _destinationToNavigate;
   final _navigationCue = ValueNotifier<NavigationCue?>(null);
 
   /// 状态栏骑行时间数码管的数字高度：比首页那一行小一号，与状态栏字号相称。
@@ -216,13 +222,47 @@ class _MainScreenState extends State<MainScreen> {
     super.initState();
     _ble = context.read<BleService>();
     _ble!.addListener(_onBleChanged);
+    NavigationIntentService.incoming.addListener(_onIncomingGeoTarget);
+    final target = NavigationIntentService.incoming.value;
+    if (target != null) {
+      NavigationIntentService.incoming.value = null;
+      _applyGeoTarget(target);
+    }
   }
 
   @override
   void dispose() {
     _ble?.removeListener(_onBleChanged);
+    NavigationIntentService.incoming.removeListener(_onIncomingGeoTarget);
     _navigationCue.dispose();
     super.dispose();
+  }
+
+  void _onIncomingGeoTarget() {
+    final target = NavigationIntentService.incoming.value;
+    if (target == null) return;
+    NavigationIntentService.incoming.value = null;
+    _applyGeoTarget(target);
+  }
+
+  /// 微信位置调起：切到导航页，交给地图规划并开始导航。
+  void _applyGeoTarget(GeoTarget target) {
+    if (!mounted) return;
+    final destination = CyclingDestination(
+      target.label.isEmpty ? '地图位置' : target.label,
+      '',
+      LatLng(target.latitude, target.longitude),
+    );
+    setState(() {
+      if (_tab == _MainTab.dashboard) _showStartupSweep = false;
+      _tab = _MainTab.navigation;
+      _destinationToNavigate = destination;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && identical(_destinationToNavigate, destination)) {
+        setState(() => _destinationToNavigate = null);
+      }
+    });
   }
 
   /// 蓝牙被关掉、或已连接的设备掉线时弹窗提醒
@@ -473,6 +513,7 @@ class _MainScreenState extends State<MainScreen> {
               onStartRide: _startRide,
               onCueChanged: (cue) => _navigationCue.value = cue,
               trackToNavigate: _trackToNavigate,
+              destinationToNavigate: _destinationToNavigate,
             ),
           ),
           if (!showingNavigation)

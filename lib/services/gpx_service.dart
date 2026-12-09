@@ -6,6 +6,8 @@ import 'package:xml/xml.dart';
 
 import '../models/ride_record.dart';
 import 'coordinate_transform.dart';
+import 'elevation_gain.dart';
+import 'track_cleanup.dart';
 
 /// 导入 GPX 时源文件的坐标系。GPX 标准使用 WGS-84，但国内地图导出的
 /// 文件常是 GCJ-02；选错会让轨迹在地图上整体偏移几百米。
@@ -196,8 +198,14 @@ class GpxService {
 
     for (var index = 0; index < tracks.length; index++) {
       final track = tracks[index];
-      final points =
-          _points(track, mode, synthesizeTime: !hasTimestamps, baseTime: synthesizedBase);
+      final parsed = _points(
+        track,
+        mode,
+        synthesizeTime: !hasTimestamps,
+        baseTime: synthesizedBase,
+      );
+      // 外部 App 导出的 GPX 同样可能带 GPS 漂移，入库前按同一口径清洗。
+      final points = const TrackCleanup().clean(parsed).points;
       if (points.length < 2) {
         skipped++;
         continue;
@@ -381,21 +389,12 @@ class GpxService {
     var distanceM = 0.0;
     var moving = 0;
     var maxSpeed = 0.0;
-    var ascent = 0.0;
-    var descent = 0.0;
+    final elevation = ElevationGainCalculator.fromPoints(points);
     for (var i = 1; i < points.length; i++) {
       final prev = points[i - 1];
       final cur = points[i];
       final meters = _distanceM(prev, cur);
       if (meters >= 1 && meters < 200) distanceM += meters;
-      final dh = cur.alt - prev.alt;
-      if (dh.abs() >= 1) {
-        if (dh > 0) {
-          ascent += dh;
-        } else {
-          descent += -dh;
-        }
-      }
       final dt = cur.t.difference(prev.t).inMilliseconds;
       if (dt > 0 && dt < 60000) {
         final kmh = (meters / 1000) / (dt / 3600000.0);
@@ -412,8 +411,8 @@ class GpxService {
       distanceKm: distanceM / 1000,
       movingSeconds: moving,
       maxSpeedKmh: maxSpeed,
-      ascentM: ascent,
-      descentM: descent,
+      ascentM: elevation.ascentM,
+      descentM: elevation.descentM,
       calories: (6.0 * 70.0 * (moving / 3600)).round(),
       id: null,
     );

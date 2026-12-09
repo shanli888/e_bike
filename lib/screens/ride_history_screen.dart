@@ -1,14 +1,19 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' show FontFeature, ImageFilter;
+import 'dart:ui' as ui show Gradient;
 
 import 'package:flutter/material.dart';
 
 import '../models/ride_record.dart';
 import '../services/gpx_file_picker.dart';
 import '../services/gpx_service.dart';
+import '../services/ride_backup.dart';
+import '../services/ride_backup_file_picker.dart';
 import '../services/ride_merge_service.dart';
 import '../services/ride_repository.dart';
 import '../services/ride_track_colors.dart';
+import '../services/track_cleanup.dart';
 import '../theme/dashboard_theme.dart';
 import '../widgets/app_dialogs.dart';
 import '../widgets/ride_track_map_view.dart';
@@ -17,17 +22,45 @@ import '../widgets/speed_elevation_chart.dart';
 /// 详情面板静止时占屏比例，地图可见高度即 1 - 该比例。
 const detailRestingExtent = 0.53;
 
+/// 详情面板能下拉到的最小比例：地图最多露出 1 - 该比例 的高度。
+///
+/// 面板往下拖 = 地图露出更多，这个下限决定了地图能放到多大。
+const detailMinExtent = 0.18;
+
+/// 判定「面板已经落在某一档」的容差（占屏比例）。
+const double detailSnapTolerance = 0.008;
+
+/// 松手后吸附到停靠档位的动画时长。
+const Duration detailDockDuration = Duration(milliseconds: 220);
+
+/// 详情面板的三个停靠档位（占屏比例），从下到上：
+///   - 底部 [detailMinExtent]：面板最扁，地图露出最多；
+///   - 半屏 [detailRestingExtent]：默认位置；
+///   - 顶部：面板完全展开，只剩顶部一条地图。
+///
+/// 返回值严格递增，且都落在 minChildSize / maxChildSize 之间，
+/// 可以直接喂给 [DraggableScrollableSheet.snapSizes]。
+List<double> detailSnapSizes(Size size, double topInset) {
+  // 顶部档要给状态栏和顶部按钮留出位置。
+  final top =
+      (1 - (topInset + 64) / size.height).clamp(detailRestingExtent, 1.0);
+  // 去重：屏幕很矮时顶部档可能正好等于半屏档，snapSizes 不允许重复。
+  return <double>{detailMinExtent, detailRestingExtent, top}.toList()..sort();
+}
+
 /// 骑行历史列表页：生涯统计 + 每次骑行卡片，点击进入详情。
 class RideHistoryScreen extends StatefulWidget {
   const RideHistoryScreen({
     super.key,
     required this.repository,
     this.gpxPicker = const GpxPlatformFilePicker(),
+    this.backupPicker = const RideBackupPlatformFilePicker(),
     this.enableNavigation = false,
   });
 
   final RideRepository repository;
   final GpxFilePicker gpxPicker;
+  final RideBackupFilePicker backupPicker;
   final bool enableNavigation;
 
   @override
@@ -103,6 +136,27 @@ class _RideHistoryScreenState extends State<RideHistoryScreen> {
                   icon: const Icon(Icons.file_upload),
                   onPressed: _importGpx,
                   tooltip: '导入 GPX',
+                ),
+                PopupMenuButton<String>(
+                  key: const ValueKey('backup-menu'),
+                  icon: const Icon(Icons.backup),
+                  tooltip: '备份与恢复',
+                  onSelected: (value) {
+                    if (value == 'backup') _backupRides();
+                    if (value == 'restore') _restoreRides();
+                  },
+                  itemBuilder: (context) => const [
+                    PopupMenuItem(
+                      key: ValueKey('backup-export'),
+                      value: 'backup',
+                      child: Text('备份轨迹到手机'),
+                    ),
+                    PopupMenuItem(
+                      key: ValueKey('backup-restore'),
+                      value: 'restore',
+                      child: Text('从文件恢复轨迹'),
+                    ),
+                  ],
                 ),
                 IconButton(
                   icon: const Icon(Icons.refresh),
@@ -445,6 +499,239 @@ class _RideHistoryScreenState extends State<RideHistoryScreen> {
         ),
       ],
     );
+  }
+
+  /// 备份：把全部骑行记录打包成一个 JSON 文件，由系统文件选择器保存到手机。
+  Future<void> _backupRides() async {
+    try {
+      final rides = await widget.repository.listAll();
+      if (!mounted) return;
+      if (rides.isEmpty) {
+        showAppToast(context, '暂无可备份的骑行记录', warning: true);
+        return;
+      }
+      final now = DateTime.now();
+      String two(int v) => v.toString().padLeft(2, '0');
+      final name = '骑行轨迹备份_${now.year}${two(now.month)}${two(now.day)}'
+          '_${two(now.hour)}${two(now.minute)}.json';
+      final saved = await widget.backupPicker.saveBackup(
+        name,
+        RideBackup().export(rides),
+      );
+      if (!mounted) return;
+      showAppToast(
+        context,
+        saved ? '已备份 ${rides.length} 条骑行' : '已取消备份',
+        warning: !saved,
+      );
+    } on RideBackupFileException catch (e) {
+      if (mounted) showAppToast(context, e.message, error: true);
+    } catch (e) {
+      if (mounted) showAppToast(context, '备份失败：$e', error: true);
+    }
+  }
+
+  /// 恢复：解析备份 → 找出相同轨迹 → 用户逐条选择重命名/跳过 → 落库。
+  Future<void> _restoreRides() async {
+    try {
+      final picked = await widget.backupPicker.pickBackup();
+      if (picked == null || !mounted) return;
+
+      final backup = RideBackup();
+      final incoming = backup.parse(picked.content);
+      if (incoming.isEmpty) {
+        showAppToast(context, '备份文件里没有骑行记录', warning: true);
+        return;
+      }
+
+      final plan = backup.plan(await widget.repository.listAll(), incoming);
+      if (!mounted) return;
+      final total = plan.restorable.length + plan.conflicts.length;
+      if (plan.conflicts.isEmpty) {
+        final confirmed = await _confirmRestore(plan.restorable.length);
+        if (!confirmed || !mounted) return;
+        for (final ride in plan.restorable) {
+          await widget.repository.save(ride);
+        }
+      } else {
+        final choices = await _showRestoreConflicts(plan);
+        if (choices == null || !mounted) return;
+        final toSave = backup.apply(plan, choices);
+        for (final ride in toSave) {
+          await widget.repository.save(ride);
+        }
+        if (!mounted) return;
+        await _load();
+        if (!mounted) return;
+        final skipped = total - toSave.length;
+        showAppToast(
+          context,
+          '已恢复 ${toSave.length} 条骑行${skipped > 0 ? '，跳过 $skipped 条' : ''}',
+        );
+        return;
+      }
+
+      if (!mounted) return;
+      await _load();
+      if (!mounted) return;
+      showAppToast(context, '已恢复 ${plan.restorable.length} 条骑行');
+    } on RideBackupException catch (e) {
+      if (mounted) showAppToast(context, e.message, error: true);
+    } on RideBackupFileException catch (e) {
+      if (mounted) showAppToast(context, e.message, error: true);
+    } catch (e) {
+      if (mounted) showAppToast(context, '恢复失败：$e', error: true);
+    }
+  }
+
+  Future<bool> _confirmRestore(int count) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF252540),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Text('恢复骑行轨迹',
+            style: TextStyle(color: Colors.white, fontSize: 17)),
+        content: Text(
+          '将把备份中的 $count 条骑行加入本机，不会覆盖已有记录。',
+          style: TextStyle(color: Colors.white.withValues(alpha: 0.7), fontSize: 13),
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('backup-confirm-cancel'),
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            key: const ValueKey('backup-confirm-ok'),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('恢复'),
+          ),
+        ],
+      ),
+    );
+    return confirmed ?? false;
+  }
+
+  /// 冲突列表：默认全部「重命名」，用户可逐条切换为「跳过」。
+  Future<Map<int, RideRestoreChoice>?> _showRestoreConflicts(
+    RideRestorePlan plan,
+  ) async {
+    final choices = <int, RideRestoreChoice>{
+      for (var i = 0; i < plan.conflicts.length; i++)
+        i: RideRestoreChoice.rename,
+    };
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: const Color(0xFF252540),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          title: const Text('发现相同轨迹',
+              style: TextStyle(color: Colors.white, fontSize: 17)),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '备份中有 ${plan.conflicts.length} 条与本机记录相同，请选择处理方式；'
+                  '另有 ${plan.restorable.length} 条可直接恢复。',
+                  style: TextStyle(
+                      color: Colors.white.withValues(alpha: 0.7), fontSize: 13),
+                ),
+                const SizedBox(height: 12),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 280),
+                  child: ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: plan.conflicts.length,
+                    itemBuilder: (context, index) {
+                      final conflict = plan.conflicts[index];
+                      return ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(
+                          conflict.incoming.name,
+                          style: const TextStyle(
+                              color: DashColors.txt, fontSize: 14),
+                        ),
+                        subtitle: Text(
+                          '${conflict.reason} · 本机：${conflict.existing.name} · '
+                          '${conflict.incoming.distanceKm.toStringAsFixed(2)} km',
+                          style: TextStyle(
+                              color: Colors.white.withValues(alpha: 0.5),
+                              fontSize: 11),
+                        ),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            ChoiceChip(
+                              key: ValueKey('backup-conflict-$index-rename'),
+                              label: const Text('重命名'),
+                              selected: choices[index] == RideRestoreChoice.rename,
+                              selectedColor: DashColors.orange.withValues(alpha: 0.25),
+                              onSelected: (_) => setDialogState(
+                                  () => choices[index] = RideRestoreChoice.rename),
+                            ),
+                            const SizedBox(width: 4),
+                            ChoiceChip(
+                              key: ValueKey('backup-conflict-$index-skip'),
+                              label: const Text('跳过'),
+                              selected: choices[index] == RideRestoreChoice.skip,
+                              selectedColor: DashColors.orange.withValues(alpha: 0.25),
+                              onSelected: (_) => setDialogState(
+                                  () => choices[index] = RideRestoreChoice.skip),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Row(
+                  children: [
+                    TextButton(
+                      key: const ValueKey('backup-conflict-all-rename'),
+                      onPressed: () => setDialogState(() {
+                        for (var i = 0; i < plan.conflicts.length; i++) {
+                          choices[i] = RideRestoreChoice.rename;
+                        }
+                      }),
+                      child: const Text('全部重命名'),
+                    ),
+                    TextButton(
+                      key: const ValueKey('backup-conflict-all-skip'),
+                      onPressed: () => setDialogState(() {
+                        for (var i = 0; i < plan.conflicts.length; i++) {
+                          choices[i] = RideRestoreChoice.skip;
+                        }
+                      }),
+                      child: const Text('全部跳过'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              key: const ValueKey('backup-conflict-cancel'),
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            TextButton(
+              key: const ValueKey('backup-conflict-confirm'),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('确认恢复'),
+            ),
+          ],
+        ),
+      ),
+    );
+    return confirmed == true ? choices : null;
   }
 
   /// 导入 GPX：先解析预览，用户确认坐标基准后批量入库。
@@ -870,6 +1157,133 @@ class _RideDetailScreenState extends State<RideDetailScreen> {
   /// true = 腾讯原生地图，false = 本地网格轨迹（不联网）。
   bool _showOnlineMap = true;
 
+  /// 正在退出详情：先卸掉原生地图（PlatformView）和毛玻璃，
+  /// 否则 Android 上原生视图不跟随 Flutter 页面转场淡出，会盖住列表闪一下。
+  bool _leaving = false;
+
+  /// 详情面板当前占屏比例。面板往下拖时变小，地图露出更多。
+  ///
+  /// 用 ValueNotifier 而不是 setState：拖动时每帧都会变，只重建地图区域，
+  /// 面板里的指标和曲线不用跟着重画。
+  final ValueNotifier<double> _sheetExtent =
+      ValueNotifier<double>(detailRestingExtent);
+
+  /// 面板当前停靠的档位（占屏比例）。
+  ///
+  /// 只有面板真正停稳在某一档上才会更新：拖动过程中的中间状态保持上一档，
+  /// 地图取景和网格视图都按这个值走，画面不会跟着手指抖。
+  final ValueNotifier<double> _snappedExtent =
+      ValueNotifier<double>(detailRestingExtent);
+
+  /// 正在执行吸附动画：动画期间忽略新的落位判定，避免自己触发自己。
+  bool _docking = false;
+
+  /// 三个停靠档位，build 时由 [_rideSheet] 按屏幕高度算好。
+  List<double> _snapSizes = const <double>[];
+
+  /// 面板尺寸控制器，用来读回当前的展开比例。
+  final DraggableScrollableController _sheetController =
+      DraggableScrollableController();
+
+  @override
+  void initState() {
+    super.initState();
+    _sheetController.addListener(_onSheetExtentChanged);
+  }
+
+  @override
+  void dispose() {
+    _sheetController.removeListener(_onSheetExtentChanged);
+    _sheetController.dispose();
+    _sheetExtent.dispose();
+    _snappedExtent.dispose();
+    super.dispose();
+  }
+
+  void _onSheetExtentChanged() {
+    if (!_sheetController.isAttached) return;
+    final extent = _sheetController.size;
+    // 地图可见高度实时跟着面板走，拖动时地图会连续变大变小；
+    // 但相机取景只认「停靠档位」，拖动过程中不动，画面不会抖。
+    if ((extent - _sheetExtent.value).abs() >= 0.002) {
+      _sheetExtent.value = extent;
+    }
+  }
+
+  /// 面板松手后吸附到最近的一档。
+  ///
+  /// 没有用 Flutter 自带的 `snap`：它在每次 widget 重建时都会因为
+  /// `snapSizes` 列表身份变化重新吸附一次（`_replaceExtent` 里用 `!=`
+  /// 比较 List），实测在真机上会把面板弹到最小档。这里自己控制，
+  /// 只认「用户真的松手了」这一个时机。
+  Future<void> _settleSheet() async {
+    if (_docking || !mounted || !_sheetController.isAttached) return;
+    if (_snapSizes.isEmpty) return;
+    final current = _sheetController.size;
+    final target = _nearestDock(current);
+    if ((target - current).abs() <= detailSnapTolerance) {
+      // 已经停在档位上，直接认定落位。
+      _landOn(target);
+      return;
+    }
+    _docking = true;
+    try {
+      await _sheetController.animateTo(
+        target,
+        duration: detailDockDuration,
+        curve: Curves.easeOutCubic,
+      );
+    } finally {
+      _docking = false;
+    }
+    if (!mounted || !_sheetController.isAttached) return;
+    // 动画可能被用户的新拖动打断：只有真的停在目标档上才算落位。
+    if ((_sheetController.size - target).abs() > detailSnapTolerance) return;
+    _landOn(target);
+  }
+
+  /// 距离 [extent] 最近的停靠档位。
+  double _nearestDock(double extent) {
+    var best = _snapSizes.first;
+    var bestDelta = (extent - best).abs();
+    for (final size in _snapSizes.skip(1)) {
+      final delta = (extent - size).abs();
+      if (delta < bestDelta) {
+        best = size;
+        bestDelta = delta;
+      }
+    }
+    return best;
+  }
+
+  /// 认定面板落到 [extent] 这一档：地图取景与网格视图都按它重排。
+  void _landOn(double extent) {
+    if ((extent - _snappedExtent.value).abs() < 1e-6) return;
+    _snappedExtent.value = extent;
+  }
+
+  /// 只关心面板滚动结束（用户松手 / 惯性滑完），此时才做吸附。
+  bool _onSheetScrollNotification(ScrollNotification notification) {
+    if (notification.depth != 0) return false;
+    if (notification is ScrollEndNotification) {
+      unawaited(_settleSheet());
+    }
+    return false;
+  }
+
+  Future<void> _close({RideSession? result}) async {
+    if (_leaving) return;
+    if (!_showOnlineMap) {
+      if (mounted) Navigator.of(context).pop(result);
+      return;
+    }
+    setState(() => _leaving = true);
+    // 等两帧，确保 PlatformView 真正从视图树移除后再开始路由动画。
+    await WidgetsBinding.instance.endOfFrame;
+    await WidgetsBinding.instance.endOfFrame;
+    if (mounted) Navigator.of(context).pop(result);
+  }
+
   Future<void> _exportGpx() async {
     final ride = widget.ride;
     final name = ride.name.trim().isEmpty ? '骑行' : ride.name;
@@ -896,7 +1310,12 @@ class _RideDetailScreenState extends State<RideDetailScreen> {
     final ride = widget.ride;
     final topInset = MediaQuery.paddingOf(context).top;
     final bottomInset = MediaQuery.paddingOf(context).bottom;
-    return Scaffold(
+    return PopScope<Object?>(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) unawaited(_close());
+      },
+      child: Scaffold(
       backgroundColor: DashColors.bg,
       body: LayoutBuilder(
         builder: (context, constraints) {
@@ -919,7 +1338,7 @@ class _RideDetailScreenState extends State<RideDetailScreen> {
                       icon: const BackButtonIcon(),
                       tooltip: MaterialLocalizations.of(context)
                           .backButtonTooltip,
-                      onPressed: () => Navigator.maybePop(context),
+                      onPressed: () => unawaited(_close()),
                     ),
                     const SizedBox(width: 8),
                     IconButton.filled(
@@ -942,7 +1361,7 @@ class _RideDetailScreenState extends State<RideDetailScreen> {
                         ),
                         icon: const Icon(Icons.navigation_outlined, size: 20),
                         tooltip: '沿轨迹导航',
-                        onPressed: () => Navigator.of(context).pop(ride),
+                        onPressed: () => unawaited(_close(result: ride)),
                       ),
                     ],
                   ],
@@ -951,6 +1370,7 @@ class _RideDetailScreenState extends State<RideDetailScreen> {
             ],
           );
         },
+      ),
       ),
     );
   }
@@ -964,18 +1384,26 @@ class _RideDetailScreenState extends State<RideDetailScreen> {
     const restingExtent = detailRestingExtent;
     const handleHeight = 26.0;
     const corners = BorderRadius.vertical(top: Radius.circular(30));
-    final reduceMotion = MediaQuery.disableAnimationsOf(context);
     final highContrast = MediaQuery.highContrastOf(context);
 
-    return DraggableScrollableSheet(
-      initialChildSize: restingExtent,
-      minChildSize: restingExtent,
-      maxChildSize:
-          (1 - (topInset + 64) / size.height).clamp(restingExtent, 1.0),
-      snap: !reduceMotion,
-      snapAnimationDuration: const Duration(milliseconds: 260),
-      shouldCloseOnMinExtent: false,
-      builder: (context, scrollController) => Align(
+    // 面板固定停在三档：底部（地图最大）、半屏、顶部。
+    final snapSizes = detailSnapSizes(size, topInset);
+    // 吸附逻辑要用档位列表，缓存一份供松手时查询。
+    _snapSizes = snapSizes;
+
+    return NotificationListener<ScrollNotification>(
+      onNotification: _onSheetScrollNotification,
+      child: DraggableScrollableSheet(
+        controller: _sheetController,
+        initialChildSize: restingExtent,
+        // 往下拖可以把面板压得更扁，地图露得更多。
+        minChildSize: detailMinExtent,
+        maxChildSize: snapSizes.last,
+        // 不用内置吸附：它按「拖动方向下一档」走，而且每次重建都会重新
+        // 吸附一次，真机上会把面板弹到最小档。改为松手后自己吸到最近档。
+        snap: false,
+        shouldCloseOnMinExtent: false,
+        builder: (context, scrollController) => Align(
         alignment: Alignment.bottomCenter,
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 640),
@@ -995,7 +1423,7 @@ class _RideDetailScreenState extends State<RideDetailScreen> {
               borderRadius: corners,
               child: Stack(
                 children: [
-                  if (!highContrast)
+                  if (!highContrast && !_leaving)
                     Positioned(
                       top: 0,
                       left: 0,
@@ -1008,7 +1436,7 @@ class _RideDetailScreenState extends State<RideDetailScreen> {
                         ),
                       ),
                     ),
-                  if (highContrast)
+                  if (highContrast || _leaving)
                     const Positioned.fill(
                         child: ColoredBox(color: DashColors.bg))
                   else ...[
@@ -1098,6 +1526,7 @@ class _RideDetailScreenState extends State<RideDetailScreen> {
           ),
         ),
       ),
+      ),
     );
   }
 
@@ -1130,8 +1559,6 @@ class _RideDetailScreenState extends State<RideDetailScreen> {
 
   Widget _trackMap(RideSession ride, double topInset, Size size) {
     final hasTrack = ride.points.length >= 2;
-    // 详情面板静止时占屏 0.53，地图实际露出的高度就是剩下的部分。
-    final mapHeight = size.height * (1 - detailRestingExtent);
     return Stack(
       key: const ValueKey('ride-track-map'),
       fit: StackFit.expand,
@@ -1143,21 +1570,50 @@ class _RideDetailScreenState extends State<RideDetailScreen> {
             child: Text('本次无轨迹点',
                 style: TextStyle(color: DashColors.muted)),
           )
-        else if (_showOnlineMap)
-          // 原生地图只铺满可见区域：被详情面板盖住的下半屏不渲染，
+        else if (_showOnlineMap && !_leaving)
+          // 原生地图只铺满可见区域：被详情面板盖住的部分不渲染，
           // 相机也按这块区域取景，轨迹不会被面板压住。
-          Positioned(
-            top: 0,
-            left: 0,
-            right: 0,
-            height: mapHeight,
-            child: RideTrackMapView(
-              points: ride.points,
-              mapBuilder: widget.mapBuilder,
+          Positioned.fill(
+            child: ValueListenableBuilder<double>(
+              valueListenable: _sheetExtent,
+              builder: (context, extent, _) {
+                final mapHeight = size.height * (1 - extent);
+                return Align(
+                  alignment: Alignment.topCenter,
+                  child: SizedBox(
+                    width: double.infinity,
+                    height: mapHeight,
+                    child: RepaintBoundary(
+                      child: ValueListenableBuilder<double>(
+                        // 取景视口跟着「停靠档位」走，而不是跟着实时高度走：
+                        // 面板只有落到某一档才换视野，拖动过程中相机保持不动，
+                        // 画面就不会被反复拉来拉去。
+                        valueListenable: _snappedExtent,
+                        builder: (context, snapped, __) => RideTrackMapView(
+                          points: ride.points,
+                          mapBuilder: widget.mapBuilder,
+                          fitViewport:
+                              Size(size.width, size.height * (1 - snapped)),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
             ),
           )
+        else if (_showOnlineMap)
+          // 退出中：原生地图已从视图树移除，用底色占位到路由动画结束。
+          const Positioned.fill(child: ColoredBox(color: Color(0xFF0E1626)))
         else
-          Positioned.fill(child: _gridMap(ride.points, topInset)),
+          Positioned.fill(
+            child: ValueListenableBuilder<double>(
+              // 网格视图同样按停靠档位取景，中间状态不重排，画面不会抖。
+              valueListenable: _snappedExtent,
+              builder: (context, snapped, _) =>
+                  _gridMap(ride.points, topInset, snapped),
+            ),
+          ),
         if (hasTrack)
           Positioned(
             top: topInset + 8,
@@ -1173,13 +1629,15 @@ class _RideDetailScreenState extends State<RideDetailScreen> {
   }
 
   /// 本地自绘网格轨迹：不联网、不需要 Key，作为地图不可用时的回退视图。
-  Widget _gridMap(List<RidePoint> points, double topInset) {
+  ///
+  /// [extent] 是详情面板停靠档位的占屏比例，轨迹只画在露出来的那块区域里。
+  Widget _gridMap(List<RidePoint> points, double topInset, double extent) {
     return Stack(
       children: [
         Positioned.fill(
           child: CustomPaint(
             key: const ValueKey('ride-track-grid'),
-            painter: _TrackPainter(points, topInset),
+            painter: _TrackPainter(points, topInset, extent),
           ),
         ),
         Positioned(
@@ -1304,10 +1762,14 @@ class _RideDetailScreenState extends State<RideDetailScreen> {
 /// 等距投影轨迹绘制：把经纬度线性映射到画布局部坐标，不依赖任何地图底图/SDK。
 /// 底图是自绘的经纬网格（仅作空间参考，不含任何真实地理要素/边界/地名）。
 class _TrackPainter extends CustomPainter {
-  _TrackPainter(this.points, this.topInset);
+  _TrackPainter(List<RidePoint> points, this.topInset, this.extent)
+      : points = const TrackCleanup().clean(points).points;
 
   final List<RidePoint> points;
   final double topInset;
+
+  /// 详情面板当前占屏比例，1 - extent 即地图露出的高度比例。
+  final double extent;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -1337,7 +1799,7 @@ class _TrackPainter extends CustomPainter {
     const pad = 26.0;
     final drawW = size.width - pad * 2;
     // 地图实际可见高度（详情面板挡住下半屏），轨迹只画在这块区域内。
-    final routeBottom = size.height * (1 - detailRestingExtent);
+    final routeBottom = size.height * (1 - extent);
     // 顶部给按钮让出空间，底部不贴着面板。
     final routeTop = math.min(topInset + 52, routeBottom * 0.2);
     final drawH = routeBottom - routeTop - 12;
@@ -1358,28 +1820,34 @@ class _TrackPainter extends CustomPainter {
         );
 
     final offsets = [for (final p in points) toOffset(p)];
-    final buckets = RideTrackColors.buckets(points);
-    // 与腾讯地图使用同一套相对速度分色。逐段绘制并用圆头端点，
-    // 相邻段之间不会出现缝隙；外发光同样跟随该段颜色。
+    final colors = RideTrackColors.pointColors(points);
+    // 每条连线在两个端点颜色之间渐变，公共端点同色，不出现色块接缝。
     for (var i = 0; i < offsets.length - 1; i++) {
       // 合并记录里的段间断点：两段各自成线，不画跨越空白的假轨迹。
       if (points[i + 1].gapBefore) continue;
-      final color = RideTrackColors.colorFor(buckets[i]);
+      if (offsets[i] == offsets[i + 1]) continue;
       canvas.drawLine(
         offsets[i],
         offsets[i + 1],
         Paint()
-          ..strokeWidth = 5
+          ..strokeWidth = 3
           ..strokeCap = StrokeCap.round
-          ..color = color.withValues(alpha: 0.16),
+          ..shader = ui.Gradient.linear(offsets[i], offsets[i + 1], [
+            colors[i].withValues(alpha: 0.16),
+            colors[i + 1].withValues(alpha: 0.16),
+          ]),
       );
       canvas.drawLine(
         offsets[i],
         offsets[i + 1],
         Paint()
-          ..strokeWidth = 2.6
+          ..strokeWidth = 1.6
           ..strokeCap = StrokeCap.round
-          ..color = color,
+          ..shader = ui.Gradient.linear(
+            offsets[i],
+            offsets[i + 1],
+            [colors[i], colors[i + 1]],
+          ),
       );
     }
 
@@ -1501,5 +1969,7 @@ class _TrackPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _TrackPainter old) =>
-      old.points != points || old.topInset != topInset;
+      old.points != points ||
+      old.topInset != topInset ||
+      old.extent != extent;
 }

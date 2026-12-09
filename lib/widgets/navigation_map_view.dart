@@ -9,6 +9,7 @@ import 'package:geolocator/geolocator.dart' show Position;
 
 import '../models/ride_record.dart';
 import '../services/gps_service.dart';
+import '../services/navigation_history.dart';
 import '../services/navigation_map_state.dart';
 import '../services/tencent_cycling_navigation.dart';
 import '../theme/dashboard_theme.dart';
@@ -50,6 +51,7 @@ class NavigationMapView extends StatefulWidget {
     this.scale = 1.0,
     this.mapBuilder,
     this.trackToNavigate,
+    this.destinationToNavigate,
     this.onGuidanceChanged,
     this.onCueChanged,
     this.navigation = const TencentCyclingNavigation(),
@@ -60,6 +62,9 @@ class NavigationMapView extends StatefulWidget {
   final double scale;
   final NavigationMapBuilder? mapBuilder;
   final RideSession? trackToNavigate;
+
+  /// 微信位置等外部调起的导航目标；设置后自动规划并开始导航。
+  final CyclingDestination? destinationToNavigate;
   final ValueChanged<bool>? onGuidanceChanged;
   final ValueChanged<NavigationCue?>? onCueChanged;
   final TencentCyclingNavigation navigation;
@@ -68,7 +73,8 @@ class NavigationMapView extends StatefulWidget {
   State<NavigationMapView> createState() => _NavigationMapViewState();
 }
 
-class _NavigationMapViewState extends State<NavigationMapView> {
+class _NavigationMapViewState extends State<NavigationMapView>
+    with WidgetsBindingObserver {
   final NavigationMapState _state = NavigationMapState();
   TencentMapController? _controller;
   Position? _shownPosition;
@@ -78,7 +84,9 @@ class _NavigationMapViewState extends State<NavigationMapView> {
   bool _rerouteQueued = false;
   double _lastOnTrackOffset = 0;
   double? _rejoinOffset;
-  double? _bearing;
+  /// 平滑后的行进方向，驱动地图旋转；避免原始航向抖动让画面左右晃。
+  double _displayHeading = 0;
+  bool _hasHeading = false;
   Position? _bearingAnchor;
   LatLng? _previousCameraTarget;
   LatLng? _cameraTarget;
@@ -86,7 +94,6 @@ class _NavigationMapViewState extends State<NavigationMapView> {
   CyclingRoute? _route;
   CyclingProgress? _progress;
   bool _guiding = false;
-  bool _pickingMapPoint = false;
   bool _confirmingMapPoint = false;
   LatLng? _selectedMapPoint;
   bool _planning = false;
@@ -97,7 +104,15 @@ class _NavigationMapViewState extends State<NavigationMapView> {
   bool _trackApproachQueued = false;
   bool _canRetryRoute = true;
 
+  /// 外部调起的目标，定位就绪后才会开始规划（导航页刚激活时还没有定位）。
+  CyclingDestination? _pendingExternalDestination;
+
   double get _trackStartRadius => math.min(35, _trackSegment.distance / 4);
+
+  /// 行进方向（正北 0°、顺时针增加），用于定位图层箭头与相机旋转。
+  ///
+  /// 相机按它旋转后，蓝点箭头在屏幕上始终朝上（车头向上视角）。
+  double get _locationHeading => _hasHeading ? _displayHeading : 0;
 
   bool get _hasTrack => _trackSegments.isNotEmpty;
   CyclingRoute get _trackSegment => _trackSegments[_trackSegmentIndex];
@@ -160,6 +175,26 @@ class _NavigationMapViewState extends State<NavigationMapView> {
         : null;
   }
 
+  void _queueExternalDestination(CyclingDestination? destination) {
+    if (destination == null) return;
+    _pendingExternalDestination = destination;
+    _tryExternalDestination();
+  }
+
+  /// 刚从微信跳进来时导航页可能还没有定位，等定位到位再规划。
+  /// 目标在入队时就捕获，之后 MainScreen 清空 widget 参数也不会取消。
+  void _tryExternalDestination() {
+    final destination = _pendingExternalDestination;
+    if (destination == null || _planning) return;
+    if (_state.locationOnMap(widget.gps) == null) return;
+    _pendingExternalDestination = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _clearRoute();
+      unawaited(_planRoute(destination, startOnSuccess: true));
+    });
+  }
+
   Future<void> _chooseDestination() async {
     final origin = _state.locationOnMap(widget.gps);
     if (origin == null) return;
@@ -178,7 +213,6 @@ class _NavigationMapViewState extends State<NavigationMapView> {
   Future<void> _confirmMapDestination(LatLng position) async {
     if (!widget.active || _planning || _confirmingMapPoint) return;
     setState(() {
-      _pickingMapPoint = false;
       _confirmingMapPoint = true;
       _selectedMapPoint = position;
     });
@@ -208,10 +242,9 @@ class _NavigationMapViewState extends State<NavigationMapView> {
       return;
     }
     _clearRoute();
-    await _planRoute(
-      CyclingDestination('地图选点', '', position),
-      startOnSuccess: true,
-    );
+    final destination = CyclingDestination('地图选点', '', position);
+    unawaited(NavigationHistory.instance.rememberDestination(destination));
+    await _planRoute(destination, startOnSuccess: true);
   }
 
   Future<void> _planRoute(
@@ -408,7 +441,7 @@ class _NavigationMapViewState extends State<NavigationMapView> {
         fix.heading <= 360 &&
         fix.headingAccuracy > 0 &&
         fix.headingAccuracy <= 45) {
-      _bearing = fix.heading % 360;
+      _setBearing(fix.heading);
       _bearingAnchor = fix;
       return;
     }
@@ -425,8 +458,25 @@ class _NavigationMapViewState extends State<NavigationMapView> {
     final y = math.sin(longitude) * math.cos(to);
     final x = math.cos(from) * math.sin(to) -
         math.sin(from) * math.cos(to) * math.cos(longitude);
-    _bearing = (math.atan2(y, x) * 180 / math.pi + 360) % 360;
+    _setBearing(math.atan2(y, x) * 180 / math.pi);
     _bearingAnchor = fix;
+  }
+
+  /// 记录原始航向并更新平滑后的朝向。
+  ///
+  /// 首帧与大幅转向（≥60°，如掉头/转弯）直接对齐，其余按最短弧做低通滤波，
+  /// 滤掉 GPS 航向的几度抖动，地图不会一直左右晃。
+  void _setBearing(double raw) {
+    final normalized = raw % 360;
+    if (!_hasHeading) {
+      _displayHeading = normalized;
+      _hasHeading = true;
+      return;
+    }
+    final delta = ((normalized - _displayHeading + 540) % 360) - 180;
+    _displayHeading = delta.abs() >= 60
+        ? normalized
+        : NavigationMapState.smoothHeading(_displayHeading, normalized);
   }
 
   void _startGuidance() {
@@ -443,8 +493,11 @@ class _NavigationMapViewState extends State<NavigationMapView> {
   }
 
   void _clearRoute() {
+    final follow = _state.follow;
     setState(_resetRoute);
     widget.onGuidanceChanged?.call(false);
+    // 退出导航后恢复正北朝上；用户自己拖过地图时不强行拉回中心。
+    if (follow) _moveToCurrent(suppressCheck: true);
   }
 
   void _resetRoute() {
@@ -463,7 +516,8 @@ class _NavigationMapViewState extends State<NavigationMapView> {
     _lastOffRouteFix = null;
     _lastOnTrackOffset = 0;
     _rejoinOffset = null;
-    _bearing = null;
+    _displayHeading = 0;
+    _hasHeading = false;
     _bearingAnchor = null;
   }
 
@@ -517,15 +571,10 @@ class _NavigationMapViewState extends State<NavigationMapView> {
     if (progress.arrived) return '前往轨迹接入点';
     if (_followingTrack) return '沿轨迹骑行';
 
-    final action = switch (progress.turn) {
-      CyclingTurn.left => '左转',
-      CyclingTurn.right => '右转',
-      CyclingTurn.uTurn => '掉头',
-      CyclingTurn.straight => '直行',
-    };
+    // 首页浮窗只留距离，转向由图标表达，文字尽量短。
     final distance = progress.maneuverDistance;
     if (distance == null) return '沿路线骑行';
-    return '${_distanceLabel(distance)}后$action';
+    return '${distance.round()}米';
   }
 
   NavigationCue? _publishedCue;
@@ -562,41 +611,34 @@ class _NavigationMapViewState extends State<NavigationMapView> {
 
   Widget _navigationControls() {
     final destination = _destination;
-    if (_pickingMapPoint) {
+    if (destination == null) {
+      // 高德风格长条搜索框：整条可点，展开搜索面板；地图长按即可直接选点。
       return Material(
-        color: DashColors.card.withValues(alpha: 0.9),
+        key: const ValueKey('navigation-search-bar'),
         borderRadius: BorderRadius.circular(12),
-        child: Padding(
-          padding: const EdgeInsets.only(left: 12),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Flexible(child: Text('轻点地图选择目的地')),
-              IconButton(
-                tooltip: '取消选点',
-                onPressed: () => setState(() => _pickingMapPoint = false),
-                icon: const Icon(Icons.close),
-              ),
-            ],
+        elevation: 3,
+        color: Colors.white,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: _planning ? null : _chooseDestination,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+            child: Row(
+              children: [
+                const Icon(Icons.search, color: DashColors.muted, size: 22),
+                const SizedBox(width: 10),
+                const Expanded(
+                  child: Text(
+                    '搜索目的地，或长按地图选点',
+                    style: TextStyle(color: DashColors.muted, fontSize: 15),
+                  ),
+                ),
+                Icon(Icons.place_outlined,
+                    color: DashColors.blue.withValues(alpha: 0.7), size: 20),
+              ],
+            ),
           ),
         ),
-      );
-    }
-    if (destination == null) {
-      return Wrap(
-        spacing: 8,
-        children: [
-          FilledButton.tonalIcon(
-            onPressed: _planning ? null : _chooseDestination,
-            icon: const Icon(Icons.search),
-            label: const Text('目的地'),
-          ),
-          FilledButton.tonalIcon(
-            onPressed: () => setState(() => _pickingMapPoint = true),
-            icon: const Icon(Icons.add_location_alt_outlined),
-            label: const Text('地图选点'),
-          ),
-        ],
       );
     }
     final route = _route;
@@ -708,14 +750,35 @@ class _NavigationMapViewState extends State<NavigationMapView> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _state.updateFrom(widget.gps);
     if (widget.trackToNavigate case final ride?) _loadTrack(ride);
+    if (widget.destinationToNavigate case final destination?) {
+      _queueExternalDestination(destination);
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _suppressTimer?.cancel();
     super.dispose();
+  }
+
+  /// App 回到前台时补一次跟随与旋转：后台期间系统可能暂停了定位回调，
+  /// 相机停在旧位置/旧角度，回来时立刻对齐到当前行进方向。
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) return;
+    if (!widget.active || _controller == null) return;
+    if (!_guiding) {
+      if (_state.follow) _moveToCurrent(suppressCheck: true);
+      return;
+    }
+    final fix = widget.gps.lastPosition;
+    if (fix != null) _updateBearing(fix);
+    _state.recenter(widget.gps);
+    _moveToCurrent(suppressCheck: true);
   }
 
   @override
@@ -726,9 +789,23 @@ class _NavigationMapViewState extends State<NavigationMapView> {
       widget.onGuidanceChanged?.call(false);
       _loadTrack(ride);
     }
+    if (!identical(
+      widget.destinationToNavigate,
+      oldWidget.destinationToNavigate,
+    )) {
+      _queueExternalDestination(widget.destinationToNavigate);
+    }
+    _tryExternalDestination();
     if (!widget.active) {
       _controller = null;
       if (!_guiding) return;
+    }
+    if (widget.active && !oldWidget.active && _guiding) {
+      // 导航页刚从隐藏状态恢复，补一次定位与视角，避免停在上一次相机位置。
+      _state.recenter(widget.gps);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _guiding) _moveToCurrent(suppressCheck: true);
+      });
     }
     final wasArrived = _progress?.arrived == true;
     _updateProgress();
@@ -749,7 +826,7 @@ class _NavigationMapViewState extends State<NavigationMapView> {
       _checkForReroute(fix);
     }
     unawaited(
-        _controller?.updateMyLocation(TencentMapLocation(latLng: position)));
+        _controller?.updateMyLocation(TencentMapLocation(latLng: position, bearing: _locationHeading)));
     if (_state.updateFrom(widget.gps)) _moveToCurrent();
   }
 
@@ -757,12 +834,14 @@ class _NavigationMapViewState extends State<NavigationMapView> {
     _controller = controller;
     final pos = _state.locationOnMap(widget.gps);
     if (pos != null) {
-      unawaited(controller.updateMyLocation(TencentMapLocation(latLng: pos)));
+      unawaited(controller.updateMyLocation(TencentMapLocation(latLng: pos, bearing: _locationHeading)));
     }
     if (_route != null && !_guiding) {
       _previewRoute();
-    } else if (_state.follow) {
-      _moveToCurrent(suppressCheck: true);
+    } else {
+      // 导航中重建地图（页面切回 / 从后台回来）时，立即回到车头向上视角。
+      if (_guiding) _state.recenter(widget.gps);
+      if (_state.follow) _moveToCurrent(suppressCheck: true);
     }
   }
 
@@ -788,7 +867,9 @@ class _NavigationMapViewState extends State<NavigationMapView> {
       CameraUpdate.newCameraPosition(CameraPosition(
         target: pos,
         zoom: _state.zoom,
-        bearing: _guiding ? _bearing ?? 0 : 0,
+        bearing: _guiding
+            ? NavigationMapState.navigationBearing(_locationHeading)
+            : 0,
       )),
       animated: animated,
     ));
@@ -880,12 +961,7 @@ class _NavigationMapViewState extends State<NavigationMapView> {
             left: 8,
             right: 8,
             top: 8,
-            child: _destination == null
-                ? Align(
-                    alignment: Alignment.topLeft,
-                    child: _navigationControls(),
-                  )
-                : _navigationControls(),
+            child: _navigationControls(),
           ),
         // 缩放与定位控件：原生地图支持双指缩放，按钮是单手操作的补充。
         if (widget.active && hasPosition)
@@ -984,9 +1060,6 @@ class _NavigationMapViewState extends State<NavigationMapView> {
       ),
       gestureRecognizers: recognizers,
       onMapCreated: _onMapCreated,
-      onTap: (position) {
-        if (_pickingMapPoint) unawaited(_confirmMapDestination(position));
-      },
       onLongPress: (position) => unawaited(_confirmMapDestination(position)),
       onCameraMove: _onCameraMove,
     );

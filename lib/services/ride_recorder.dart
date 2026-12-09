@@ -4,9 +4,11 @@ import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 
 import '../models/ride_record.dart';
+import 'elevation_gain.dart';
 import 'ride_notification.dart';
 import 'ride_repository.dart';
 import 'ride_tracking_channel.dart';
+import 'track_cleanup.dart';
 
 /// 骑行记录状态
 enum RideRecordState {
@@ -76,7 +78,8 @@ class SpeedAutoPause {
 /// - 距离：相邻有效点的球面距离累加，过滤 >200m 的跳点与精度 >50m 的定位。
 /// - 移动时长：仅在速度 >0.5km/h 且未暂停时累加（沿用「有速度才算移动」）。
 /// - 均速：距离 / 移动时长；极速：取定位速度最大值。
-/// - 爬升/下降：相邻点高程差，绝对值 >1m 才计入（滤掉 GPS 高程抖动）。
+/// - 爬升/下降：按 25m 距离窗口取高度中值，相邻窗口净高差 >1.5m 才计入，
+///   避免 GPS 高程抖动被逐点累加（见 [ElevationGainCalculator]）。
 /// - 坡度：相邻有效点高程差 / 水平距离（百分比），EMA 平滑后展示。
 /// - 卡路里：MET 模型，骑行 MET=6.0，体重默认 70kg（预留设置）。
 class RideRecorder extends ChangeNotifier {
@@ -171,6 +174,7 @@ class RideRecorder extends ChangeNotifier {
   double _maxSpeedKmh = 0;
   double _ascentM = 0;
   double _descentM = 0;
+  final ElevationGainCalculator _elevation = ElevationGainCalculator();
 
   /// 实时坡度（百分比，上坡为正）。由相邻 GPS 点高程差 / 水平距离估算，
   /// EMA 平滑以抑制 GPS 高程抖动；null 表示暂无有效数据。
@@ -202,6 +206,7 @@ class RideRecorder extends ChangeNotifier {
       _moving.inSeconds > 0 ? _distanceKm / (_moving.inSeconds / 3600) : 0;
   double get maxSpeedKmh => _maxSpeedKmh;
   double get ascentM => _ascentM;
+  double get descentM => _descentM;
   double? get slopePercent => _slopePercent;
   double get calories => (_metCycling * defaultWeightKg *
           (_moving.inSeconds / 3600))
@@ -359,6 +364,10 @@ class RideRecorder extends ChangeNotifier {
     _maxSpeedKmh = (event['maxSpeedKmh'] as num?)?.toDouble() ?? _maxSpeedKmh;
     _ascentM = (event['ascentM'] as num?)?.toDouble() ?? _ascentM;
     _descentM = (event['descentM'] as num?)?.toDouble() ?? _descentM;
+    // 原生模式没有 Dart 定位流，实时坡度由原生服务算好后随状态推送。
+    if (event.containsKey('slopePercent')) {
+      _slopePercent = (event['slopePercent'] as num?)?.toDouble();
+    }
     final status = event['status'] as String?;
     if (status != null) _status = status;
     notifyListeners();
@@ -380,6 +389,13 @@ class RideRecorder extends ChangeNotifier {
     }
     _endTime = _now();
     if (nativeData != null) _applyNativeResult(nativeData);
+
+    // 落盘前剔除 GPS 漂移点、补齐短断口。汇总指标沿用采集端口径，
+    // 不与骑行中实时展示的数字互相打架；历史展示层再清洗一次是幂等的。
+    final cleaned = const TrackCleanup().clean(_points);
+    _points
+      ..clear()
+      ..addAll(cleaned.points);
 
     final start = _startTime ?? _endTime!;
     final end = _endTime!;
@@ -443,6 +459,7 @@ class RideRecorder extends ChangeNotifier {
     _maxSpeedKmh = 0;
     _ascentM = 0;
     _descentM = 0;
+    _elevation.resetAll();
     _slopePercent = null;
     _autoPause.reset();
     _points.clear();
@@ -491,6 +508,13 @@ class RideRecorder extends ChangeNotifier {
           accuracy: (p['accuracy'] as num?)?.toDouble() ?? 0,
         ));
       }
+    }
+    // 原生服务的逐点高程累加会把 GPS 抖动放大成假爬升，落盘前按完整轨迹重算。
+    // 点数太少时不覆盖（快照异常等情况），保留服务汇总值。
+    if (_points.length >= 10) {
+      final elevation = ElevationGainCalculator.fromPoints(_points);
+      _ascentM = elevation.ascentM;
+      _descentM = elevation.descentM;
     }
   }
 
@@ -562,9 +586,11 @@ class RideRecorder extends ChangeNotifier {
       }
       _lastTick = now;
 
-      // 距离 + 爬升只基于有效相邻点
+      // 距离 + 爬升只基于有效相邻点；高程交给窗口化计算器抑噪。
       final prev = _last;
-      if (prev != null && p.accuracy <= 50) {
+      if (prev == null) {
+        _elevation.seed(p.altitude);
+      } else if (p.accuracy <= 50) {
         final meters = Geolocator.distanceBetween(
           prev.latitude,
           prev.longitude,
@@ -573,14 +599,9 @@ class RideRecorder extends ChangeNotifier {
         );
         if (meters >= 1 && meters < 200) {
           _distanceKm += meters / 1000;
-        }
-        final dh = p.altitude - prev.altitude;
-        if (dh.abs() >= 1.0) {
-          if (dh > 0) {
-            _ascentM += dh;
-          } else {
-            _descentM += -dh;
-          }
+          _elevation.add(p.altitude, horizontalM: meters);
+          _ascentM = _elevation.ascentM;
+          _descentM = _elevation.descentM;
         }
       }
       if (speedKmh > _maxSpeedKmh && speedKmh < 120) _maxSpeedKmh = speedKmh;

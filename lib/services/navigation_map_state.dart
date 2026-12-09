@@ -44,6 +44,36 @@ class NavigationMapState {
     return LatLng(c.lat, c.lon);
   }
 
+  /// GPS 航向（正北 0°、顺时针增加，90° 为东）→ 腾讯地图相机旋转角。
+  ///
+  /// 腾讯 SDK 的 CameraPosition.bearing 表示地图自身顺时针旋转的角度：
+  /// bearing=90 时地图顺时针转 90°，屏幕上方指向西。导航跟随时要让行进
+  /// 方向朝屏幕上方，所以必须取航向的反向角。
+  static double cameraBearingFromHeading(double heading) {
+    final normalized = heading % 360;
+    return (360 - normalized) % 360;
+  }
+
+  /// 导航视角下的相机旋转角：箭头固定在屏幕上方，地图随行进方向转动。
+  ///
+  /// 与 [cameraBearingFromHeading] 同一语义，抽成独立入口是为了让调用方
+  /// 明确「只在导航中开启车头向上」，非导航时地图保持正北朝上。
+  static double navigationBearing(double heading) =>
+      cameraBearingFromHeading(heading);
+
+  /// 航向低通滤波（角度按最短弧插值），避免 GPS 航向抖动让地图不停晃。
+  ///
+  /// [previous]、[next] 单位为度，返回 0~360。首帧请直接使用原始航向，
+  /// 不要用本方法（previous 无意义）。
+  static double smoothHeading(
+    double previous,
+    double next, {
+    double factor = 0.35,
+  }) {
+    final delta = ((next - previous + 540) % 360) - 180;
+    return (previous + delta * factor + 360) % 360;
+  }
+
   /// 轨迹折线（GCJ-02）。腾讯 Polyline 要求至少 2 个点。
   Set<Polyline> polylines(GpsService gps) {
     final trail = gps.mapTrail;

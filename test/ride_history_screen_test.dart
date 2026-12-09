@@ -5,6 +5,8 @@ import 'package:bike_computer/models/ride_record.dart';
 import 'package:bike_computer/screens/ride_history_screen.dart';
 import 'package:bike_computer/services/gpx_file_picker.dart';
 import 'package:bike_computer/services/coordinate_transform.dart';
+import 'package:bike_computer/services/ride_backup.dart';
+import 'package:bike_computer/services/ride_backup_file_picker.dart';
 import 'package:bike_computer/services/ride_repository.dart';
 import 'package:bike_computer/theme/dashboard_theme.dart';
 import 'package:bike_computer/widgets/speed_elevation_chart.dart';
@@ -18,11 +20,15 @@ class _MapCall {
     required this.camera,
     required this.polylines,
     required this.markers,
+    this.onCameraMoveEnd,
+    this.onMapCreated,
   });
 
   final CameraPosition camera;
   final Set<Polyline> polylines;
   final Set<Marker> markers;
+  void Function(CameraPosition)? onCameraMoveEnd;
+  MapCreatedCallback? onMapCreated;
 }
 
 final List<_MapCall> _mapCalls = <_MapCall>[];
@@ -33,11 +39,15 @@ Widget _stubMapBuilder({
   required TencentMapApiKey apiKey,
   required Set<Polyline> polylines,
   required Set<Marker> markers,
+  void Function(CameraPosition)? onCameraMoveEnd,
+  MapCreatedCallback? onMapCreated,
 }) {
   _mapCalls.add(_MapCall(
     camera: initialCameraPosition,
     polylines: polylines,
     markers: markers,
+    onCameraMoveEnd: onCameraMoveEnd,
+    onMapCreated: onMapCreated,
   ));
   return SizedBox.expand(key: key);
 }
@@ -96,6 +106,24 @@ class _FakePicker implements GpxFilePicker {
 
   @override
   Future<bool> saveGpx(String suggestedName, String content) async {
+    savedName = suggestedName;
+    savedContent = content;
+    return true;
+  }
+}
+
+class _FakeBackupPicker implements RideBackupFilePicker {
+  _FakeBackupPicker({this.picked});
+
+  final RideBackupPickedFile? picked;
+  String? savedName;
+  String? savedContent;
+
+  @override
+  Future<RideBackupPickedFile?> pickBackup() async => picked;
+
+  @override
+  Future<bool> saveBackup(String suggestedName, String content) async {
     savedName = suggestedName;
     savedContent = content;
     return true;
@@ -372,6 +400,61 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('详情页在轨迹上叠加公里标记', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(480, 1200));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    _mapCalls.clear();
+    final start = DateTime(2026, 12, 6, 15);
+    final longRide = RideSession(
+      id: 'long',
+      startTime: start,
+      endTime: start.add(const Duration(hours: 1)),
+      movingSeconds: 3600,
+      distanceKm: 6.6,
+      avgSpeedKmh: 6.6,
+      maxSpeedKmh: 30,
+      ascentM: 60,
+      descentM: 59,
+      calories: 300,
+      name: '长骑行',
+      points: [
+        RidePoint(lat: 31.23, lon: 121.47, alt: 10, t: start),
+        for (var i = 1; i <= 60; i++)
+          RidePoint(
+            lat: 31.23 + i * 0.001,
+            lon: 121.47,
+            alt: 10,
+            t: start.add(Duration(seconds: i * 5)),
+          ),
+      ],
+    );
+
+    await tester.pumpWidget(MaterialApp(
+      home: RideDetailScreen(
+        ride: longRide,
+        mapBuilder: _stubMapBuilder,
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    final call = _mapCalls.last;
+    expect(
+      call.markers.map((m) => m.id),
+      containsAll(['ride-km-2', 'ride-km-4', 'ride-km-6']),
+    );
+
+    // 放大后地图回调按新视野重排里程碑，1km 一个标签。
+    call.onCameraMoveEnd!(
+      const CameraPosition(target: LatLng(31.23, 121.47), zoom: 15),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      _mapCalls.last.markers.map((m) => m.id),
+      containsAll(['ride-km-1', 'ride-km-3', 'ride-km-5']),
+    );
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('网格轨迹不再显示非导航地图说明文字', (tester) async {
     await tester.binding.setSurfaceSize(const Size(390, 844));
     addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -412,6 +495,171 @@ void main() {
         tester.getCenter(find.byKey(const ValueKey('map-layer-toggle')));
     expect(toggle.dx, greaterThan(280), reason: '切换按钮仍在右上角');
     expect(toggle.dy, lessThan(100));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('详情面板下拉后吸附到底部档，落位后地图才按新视野重新取景',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    _mapCalls.clear();
+
+    // 竖向轨迹：视口高度才是缩放瓶颈，地图变大后相机才需要放大。
+    final ride = RideSession(
+      id: 'tall',
+      startTime: DateTime(2026, 12, 8, 9),
+      endTime: DateTime(2026, 12, 8, 10),
+      movingSeconds: 3600,
+      distanceKm: 12.0,
+      avgSpeedKmh: 12,
+      maxSpeedKmh: 20,
+      ascentM: 100,
+      descentM: 100,
+      calories: 300,
+      name: '纵向骑行',
+      points: [
+        RidePoint(
+            lat: 31.00,
+            lon: 121.4700,
+            alt: 10,
+            t: DateTime(2026, 12, 8, 9)),
+        RidePoint(
+            lat: 31.10,
+            lon: 121.4750,
+            alt: 20,
+            t: DateTime(2026, 12, 8, 9, 30)),
+      ],
+    );
+
+    await tester.pumpWidget(MaterialApp(
+      home: RideDetailScreen(
+        ride: ride,
+        mapBuilder: _stubMapBuilder,
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    final map = find.byKey(const ValueKey('ride-sdk-map'));
+    final scroll = find.byKey(const ValueKey('ride-detail-scroll'));
+
+    final restHeight = tester.getSize(map).height;
+    expect(restHeight, closeTo(844 * 0.47, 1), reason: '静止时地图露出 47%');
+    final restZoom = _mapCalls.last.camera.zoom;
+    expect(_mapCalls.last.onMapCreated, isNotNull,
+        reason: '原生地图建好后才有控制器重新取景');
+
+    // 抓住数据卡片往下拖：拖动过程中相机保持不动，画面不会抖。
+    await tester.drag(scroll, const Offset(0, 200));
+    await tester.pump();
+    expect(tester.getSize(map).height, greaterThan(restHeight),
+        reason: '拖动过程中地图可见高度实时变化');
+    expect(_mapCalls.last.camera.zoom, restZoom,
+        reason: '拖动过程中不应重新取景，相机动了就会抖');
+
+    // 松手后面板吸附到最下面一档（地图露出最多）。
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+
+    final grown = tester.getSize(map).height;
+    expect(grown, closeTo(844 * (1 - detailMinExtent), 1),
+        reason: '下拉后应吸附到底部档，地图露出最多');
+    expect(_mapCalls.last.camera.zoom, greaterThan(restZoom),
+        reason: '落位后按新视野重新取景，轨迹不会被裁掉');
+
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('面板松手后只停在三档之一，不会停在半路', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(MaterialApp(
+      home: RideDetailScreen(
+        ride: _ride(),
+        mapBuilder: _stubMapBuilder,
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    final map = find.byKey(const ValueKey('ride-sdk-map'));
+    final scroll = find.byKey(const ValueKey('ride-detail-scroll'));
+
+    // 半屏与底部之间松手：吸附到最近的一档，不会停在中间。
+    await tester.drag(scroll, const Offset(0, 120));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+
+    final height = tester.getSize(map).height;
+    final snaps = <double>[
+      844 * (1 - detailMinExtent),
+      844 * (1 - detailRestingExtent),
+      64.0, // 顶部档：测试环境没有状态栏 inset，只留 64px 给顶部按钮
+    ];
+    expect(snaps.any((h) => (h - height).abs() < 1.5), isTrue,
+        reason: '面板应停在三档之一，实际地图高度 $height');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('面板上推吸附到顶部档，地图只剩顶部一条', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(MaterialApp(
+      home: RideDetailScreen(
+        ride: _ride(),
+        mapBuilder: _stubMapBuilder,
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    final map = find.byKey(const ValueKey('ride-sdk-map'));
+    final scroll = find.byKey(const ValueKey('ride-detail-scroll'));
+
+    await tester.drag(scroll, const Offset(0, -600));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+
+    expect(tester.getSize(map).height, closeTo(64, 1),
+        reason: '顶部档只留一条地图给顶部按钮');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('页面重建不会把面板弹到别的档位', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(MaterialApp(
+      home: RideDetailScreen(
+        ride: _ride(),
+        mapBuilder: _stubMapBuilder,
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    final sheet = find.byKey(const ValueKey('ride-detail-sheet'));
+    final scroll = find.byKey(const ValueKey('ride-detail-scroll'));
+
+    // 拖到底部档停稳。
+    await tester.drag(scroll, const Offset(0, 300));
+    await tester.pumpAndSettle();
+    final docked = tester.getSize(sheet).height;
+    expect(docked, closeTo(844 * detailMinExtent, 1.5));
+
+    // 切图层会触发整页重建（MediaQuery / 系统栏变化也走这条路）。
+    // 曾经用内置 snap 时，重建会按 snapSizes 重新吸附一次，真机上直接把
+    // 面板弹到最小档；这里锁住「重建不改档位」。
+    await tester.tap(find.byKey(const ValueKey('map-layer-toggle')));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(sheet).height, closeTo(docked, 1.5),
+        reason: '重建后应保持原来的停靠档位');
+
+    await tester.tap(find.byKey(const ValueKey('map-layer-toggle')));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(sheet).height, closeTo(docked, 1.5),
+        reason: '来回重建也不该漂移');
     expect(tester.takeException(), isNull);
   });
 
@@ -722,5 +970,91 @@ void main() {
     expect(pixelCount(const Color(0xFF00F57A)), greaterThan(20),
         reason: '相对快段应绘制亮绿色');
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('备份入口把全部骑行写入单个 JSON 文件', (tester) async {
+    final repo = _FakeRepo(_ride(), rides: [_ride(), _secondRide()]);
+    final picker = _FakeBackupPicker();
+    await tester.pumpWidget(MaterialApp(
+      home: RideHistoryScreen(repository: repo, backupPicker: picker),
+    ));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('backup-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('backup-export')));
+    await tester.pumpAndSettle();
+
+    expect(picker.savedName, contains('骑行轨迹备份_'));
+    final rides = RideBackup().parse(picker.savedContent!);
+    expect(rides.map((r) => r.id), ['r1', 'r2']);
+    expect(find.text('已备份 2 条骑行'), findsOneWidget);
+  });
+
+  testWidgets('恢复冲突可选择跳过，仅写入无冲突记录', (tester) async {
+    final local = _ride();
+    final repo = _FakeRepo(local);
+    final conflict = local.toJson()..['id'] = 'backup-r1';
+    final picker = _FakeBackupPicker(
+      picked: RideBackupPickedFile(
+        name: 'backup.json',
+        content: RideBackup().export([
+          RideSession.fromJson(conflict),
+          _secondRide(),
+        ]),
+      ),
+    );
+    await tester.pumpWidget(MaterialApp(
+      home: RideHistoryScreen(repository: repo, backupPicker: picker),
+    ));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('backup-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('backup-restore')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('发现相同轨迹'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('backup-conflict-0-skip')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('backup-conflict-confirm')));
+    await tester.pumpAndSettle();
+
+    expect(repo.saved.map((r) => r.id), ['r2']);
+    expect(find.text('已恢复 1 条骑行，跳过 1 条'), findsOneWidget);
+  });
+
+  testWidgets('恢复冲突可选择重命名，保留数据并生成新 id', (tester) async {
+    final local = _ride();
+    final repo = _FakeRepo(local);
+    final conflict = local.toJson()..['id'] = 'backup-r1';
+    final picker = _FakeBackupPicker(
+      picked: RideBackupPickedFile(
+        name: 'backup.json',
+        content: RideBackup().export([RideSession.fromJson(conflict)]),
+      ),
+    );
+    await tester.pumpWidget(MaterialApp(
+      home: RideHistoryScreen(repository: repo, backupPicker: picker),
+    ));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('backup-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('backup-restore')));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('backup-conflict-0-rename')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('backup-conflict-confirm')));
+    await tester.pumpAndSettle();
+
+    expect(repo.saved, hasLength(1));
+    final renamed = repo.saved.single;
+    expect(renamed.id, isNot('backup-r1'));
+    expect(renamed.id, isNot('r1'));
+    expect(renamed.name, '午后骑行${RideBackup.renameSuffix}');
+    expect(renamed.distanceKm, local.distanceKm);
+    expect(find.text('已恢复 1 条骑行'), findsOneWidget);
   });
 }

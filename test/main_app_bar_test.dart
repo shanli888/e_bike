@@ -207,13 +207,16 @@ void main() {
 
     gps.sample(0, 12);
     await tester.pump();
-    final speed = tester.widget<Text>(find.byKey(const ValueKey('navigation-speed')));
-    expect(speed.textSpan?.toPlainText(), '12 km/h');
+    expect(find.byKey(const ValueKey('navigation-speed')), findsNothing,
+        reason: '没有导航也没有骑行时，左下角不显示速度浮窗');
     gps.sample(1, 12);
     expect(starts, 0);
 
     final map = tester.widget<NavigationMapView>(find.byType(NavigationMapView));
     map.onGuidanceChanged!(true);
+    await tester.pump();
+    final speed = tester.widget<Text>(find.byKey(const ValueKey('navigation-speed')));
+    expect(speed.textSpan?.toPlainText(), '12 km/h');
     gps.sample(2, 12);
     gps.sample(2, 12);
     expect(starts, 0);
@@ -226,6 +229,9 @@ void main() {
 
     map.onGuidanceChanged!(true);
     map.onGuidanceChanged!(false);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('navigation-speed')), findsNothing,
+        reason: '退出导航且没有在骑行时重新隐藏');
     gps.sample(7, 12);
     gps.sample(8, 12);
     expect(starts, 1);
@@ -286,26 +292,27 @@ void main() {
     await tester.pumpAndSettle();
     final map = tester.widget<NavigationMapView>(find.byType(NavigationMapView));
     map.onGuidanceChanged!(true);
-    map.onCueChanged!((icon: Icons.turn_right, message: '94 米后右转'));
+    map.onCueChanged!((icon: Icons.turn_right, message: '94米'));
     await tester.tap(find.text('码表'));
     await tester.pumpAndSettle();
 
-    expect(gps.mapRequests, [true, true]);
+    // 导航中切到码表页仍继续观察定位；重复的相同请求会被去重，只保留一次。
+    expect(gps.mapRequests, [true]);
     expect(find.descendant(of: card, matching: find.byIcon(Icons.turn_right)), findsOneWidget);
-    expect(find.text('94 米后右转'), findsOneWidget);
+    expect(find.text('94米'), findsOneWidget);
     expect(tester.getRect(gauge), initialGaugeRect);
     expect(tester.getRect(card).top, tester.getRect(gauge).top);
     final arrow = find.descendant(of: card, matching: find.byIcon(Icons.turn_right));
     expect(tester.widget<Icon>(arrow).size, 32);
     final label = find.byKey(const ValueKey('dashboard-navigation-label'));
     expect(tester.getRect(label).top, tester.getRect(card).top);
-    expect(tester.getRect(arrow).right, lessThan(tester.getRect(find.text('94 米后右转')).left));
+    expect(tester.getRect(arrow).right, lessThan(tester.getRect(find.text('94米')).left));
     final number = find.byKey(const ValueKey('speed-number-page'));
     final numberRect = tester.getRect(number);
     map.onCueChanged!(null);
     await tester.pump();
     expect(tester.getRect(number), numberRect);
-    map.onCueChanged!((icon: Icons.turn_right, message: '94 米后右转'));
+    map.onCueChanged!((icon: Icons.turn_right, message: '94米'));
     await tester.pump();
     expect(tester.getSize(card).width, lessThanOrEqualTo(168));
     await tester.tap(card);

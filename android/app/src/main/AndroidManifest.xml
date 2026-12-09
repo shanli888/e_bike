@@ -51,6 +51,15 @@
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
+            <!-- 微信聊天位置 / 浏览器「在地图中打开」：收到 geo: 经纬度后直接规划骑行导航 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <!-- 标准地图应用分类：部分地图选择器按此分类筛选 -->
+                <category android:name="android.intent.category.APP_MAPS"/>
+                <data android:scheme="geo"/>
+            </intent-filter>
         </activity>
         <!-- 骑行记录前台服务：后台持续计时、采集轨迹并更新状态栏通知 -->
         <service

@@ -482,4 +482,91 @@ void main() {
       recorder.dispose();
     });
   });
+
+  group('RideRecorder 爬升口径（窗口化高程）', () {
+    test('GPS 高度抖动不再被逐点累加成假爬升', () async {
+      final tmp = await Directory.systemTemp.createTemp('ride_gain_test_');
+      addTearDown(() async {
+        if (await tmp.exists()) await tmp.delete(recursive: true);
+      });
+      final controller = StreamController<Position>.broadcast();
+      var clock = DateTime(2026, 12, 6, 15);
+      final recorder = RideRecorder(
+        RideRepository(dir: tmp),
+        positionStream: () => controller.stream,
+        locationReady: () async => null,
+        now: () => clock,
+      );
+      const noise = <double>[0, 2.5, -1.5, 3, -2, 1.5, -3, 2, 0.5, -2.5];
+
+      expect(await recorder.start(), isTrue);
+      for (var i = 0; i < 400; i++) {
+        clock = clock.add(const Duration(seconds: 1));
+        controller.add(Position(
+          latitude: 30.2 + i * 0.00005,
+          longitude: 120.2,
+          timestamp: clock,
+          accuracy: 5,
+          altitude: 10 + noise[i % noise.length],
+          altitudeAccuracy: 1,
+          heading: 0,
+          headingAccuracy: 1,
+          speed: 5,
+          speedAccuracy: 1,
+        ));
+        await Future<void>.delayed(Duration.zero);
+      }
+
+      expect(recorder.distanceKm, greaterThan(1));
+      expect(recorder.ascentM, lessThan(30));
+      expect(recorder.ascentM + recorder.descentM, lessThan(60));
+
+      await controller.close();
+      recorder.dispose();
+    });
+  });
+
+  group('RideRecorder 落盘前轨迹清洗', () {
+    test('GPS 漂移点不写入历史记录', () async {
+      final tmp = await Directory.systemTemp.createTemp('ride_cleanup_test_');
+      addTearDown(() async {
+        if (await tmp.exists()) await tmp.delete(recursive: true);
+      });
+      final controller = StreamController<Position>.broadcast();
+      var clock = DateTime(2026, 12, 7, 10);
+      final recorder = RideRecorder(
+        RideRepository(dir: tmp),
+        positionStream: () => controller.stream,
+        locationReady: () async => null,
+        now: () => clock,
+      );
+
+      expect(await recorder.start(), isTrue);
+      for (var i = 0; i < 300; i++) {
+        clock = clock.add(const Duration(seconds: 1));
+        controller.add(Position(
+          latitude: 30.2 + i * 0.00005,
+          longitude: i == 150 ? 120.2004 : 120.2, // 约 38m 瞬时漂移
+          timestamp: clock,
+          accuracy: 5,
+          altitude: 10,
+          altitudeAccuracy: 1,
+          heading: 0,
+          headingAccuracy: 1,
+          speed: 5,
+          speedAccuracy: 1,
+        ));
+        await Future<void>.delayed(Duration.zero);
+      }
+      final ride = await recorder.finish();
+      expect(ride, isNotNull);
+      expect(
+        ride!.points.every((p) => (p.lon - 120.2).abs() < 0.0002),
+        isTrue,
+        reason: '落库轨迹不应保留漂移点',
+      );
+      await controller.close();
+      recorder.dispose();
+    });
+  });
 }

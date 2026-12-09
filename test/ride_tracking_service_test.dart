@@ -101,6 +101,7 @@ void main() {
         'maxSpeedKmh': 35.0,
         'ascentM': 120.0,
         'descentM': 30.0,
+        'slopePercent': 3.5,
         'status': '正在记录（精度 5 m）',
       });
       await pumpEventQueue();
@@ -109,6 +110,7 @@ void main() {
       expect(recorder.distanceKm, closeTo(1.8, 1e-6));
       expect(recorder.maxSpeedKmh, 35.0);
       expect(recorder.ascentM, 120.0);
+      expect(recorder.slopePercent, closeTo(3.5, 1e-6));
       expect(recorder.status, '正在记录（精度 5 m）');
       // 通知由原生服务维护，Dart 不应再推一条
       expect(notification.events, isEmpty);
@@ -178,6 +180,44 @@ void main() {
 
       final saved = await repo.listAll();
       expect(saved.any((r) => r.id == ride.id), isTrue);
+    });
+
+    test('finish 按轨迹点重算爬升，不采用服务虚高的汇总值', () async {
+      final tmp = await Directory.systemTemp.createTemp('ride_native_gain_');
+      final repo = RideRepository(dir: tmp);
+      final channel = _FakeTrackingChannel();
+      final recorder = _recorder(repo: repo, channel: channel);
+      expect(await recorder.start(), isTrue);
+
+      final startMs = DateTime(2026, 12, 6, 15).millisecondsSinceEpoch;
+      const noise = <double>[0, 2.5, -1.5, 3, -2, 1.5, -3, 2, 0.5, -2.5];
+      final rawPoints = <dynamic>[
+        for (var i = 0; i < 60; i++)
+          <String, dynamic>{
+            'lat': 30.0 + i * 0.00005,
+            'lon': 120.0,
+            'alt': 10.0 + noise[i % noise.length],
+            't': startMs + i * 1000,
+            'speedKmh': 20.0,
+            'accuracy': 5.0,
+          },
+      ];
+      channel.finishResult = <String, dynamic>{
+        'state': 'idle',
+        'startTimeMs': startMs,
+        'endTimeMs': startMs + 60000,
+        'elapsedMs': 60000,
+        'distanceKm': 3.0,
+        'maxSpeedKmh': 30.0,
+        'ascentM': 200.0,
+        'descentM': 150.0,
+        'points': rawPoints,
+      };
+
+      final ride = await recorder.finish();
+      expect(ride, isNotNull);
+      expect(ride!.ascentM, lessThan(20));
+      expect(ride.descentM, lessThan(20));
     });
 
     test('进程被划掉后从快照恢复：状态与指标由服务推送，不重新 start', () async {

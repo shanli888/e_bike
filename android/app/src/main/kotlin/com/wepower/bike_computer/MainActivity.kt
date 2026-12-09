@@ -9,8 +9,10 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.location.Location
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Log
@@ -22,11 +24,15 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
     private val channelName = "bike_computer/system_settings"
     private val gpxChannelName = "bike_computer/gpx"
+    private val backupChannelName = "bike_computer/backup"
     private val notificationChannelName = "bike_computer/ride_notification"
     private val trackingChannelName = "bike_computer/ride_tracking"
     private val trackingEventChannelName = "bike_computer/ride_tracking_events"
+    private val navigationIntentChannelName = "bike_computer/navigation_intent"
     private val requestOpenGpx = 2001
     private val requestSaveGpx = 2002
+    private val requestOpenBackup = 2003
+    private val requestSaveBackup = 2004
     private val requestRideNotification = 3001
 
     // 骑行状态通知渠道 / ID：与 geolocator 自己的 IMPORTANCE_NONE 后台通知分开，
@@ -38,50 +44,169 @@ class MainActivity : FlutterActivity() {
     private var pendingAfterNotificationPermission: ((Boolean) -> Unit)? = null
 
     // SAF 的 onActivityResult 回调可能晚于 Dart 调用，暂存未完成的结果。
-    private var pendingGpxResult: MethodChannel.Result? = null
-    private var pendingGpxMode = 0
-    private var pendingGpxName: String? = null
-    private var pendingGpxContent: String? = null
+    // GPX 与备份共用一套文件操作，避免两套重复逻辑。
+    private var pendingFileResult: MethodChannel.Result? = null
+    private var pendingFileMode = 0
+    private var pendingFileContent: String? = null
+
+    // 微信位置等外部 geo: 调用：冷启动时 Dart 主动 consumePending，
+    // 已在前台时通过 onGeoIntent 推送；Dart 确认收到后才清空，避免丢事件。
+    private var navigationIntentChannel: MethodChannel? = null
+    private var pendingGeoTarget: Map<String, Any>? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        // 必须在 super 之前：FlutterActivity 会在 super.onCreate 里启动 Dart main，
+        // 而 main() 会立刻 consumePending，太晚捕获会丢掉冷启动的 geo 目标。
+        captureGeoIntent(intent)
+        super.onCreate(savedInstanceState)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureGeoIntent(intent)
+        val target = pendingGeoTarget ?: return
+        navigationIntentChannel?.invokeMethod(
+            "onGeoIntent",
+            target,
+            object : MethodChannel.Result {
+                override fun success(result: Any?) { pendingGeoTarget = null }
+                override fun error(code: String, message: String?, details: Any?) {}
+                override fun notImplemented() {}
+            },
+        )
+    }
+
+    /// 解析 geo:lat,lng / geo:0,0?q=lat,lng(名称) / Intent.EXTRA_LOCATION。
+    /// 微信与浏览器分享位置两种写法都会出现，坐标本身即 GCJ-02，不再做坐标转换。
+    private fun captureGeoIntent(intent: Intent?) {
+        if (intent == null) return
+        val uri = intent.data
+        val target = if (uri != null && uri.scheme.equals("geo", ignoreCase = true)) {
+            parseGeoUri(uri, intent)
+        } else {
+            parseLocationExtra(intent)
+        }
+        if (target != null) pendingGeoTarget = target
+    }
+
+    private fun parseGeoUri(uri: Uri, intent: Intent): Map<String, Any>? {
+        val ssp = uri.schemeSpecificPart ?: return null
+        val queryAt = ssp.indexOf('?')
+        val path = if (queryAt >= 0) ssp.substring(0, queryAt) else ssp
+        val query = if (queryAt >= 0) ssp.substring(queryAt + 1) else ""
+        var label = intent.getStringExtra(Intent.EXTRA_TITLE) ?: ""
+
+        var lat: Double? = null
+        var lon: Double? = null
+        val pair = path.split(",")
+        if (pair.size >= 2) {
+            lat = pair[0].trim().toDoubleOrNull()
+            lon = pair[1].trim().toDoubleOrNull()
+        }
+
+        // geo:0,0?q=39.90,116.40(xxx) 是地图类应用最常见的写法。
+        val q = query.split("&")
+            .firstOrNull { it.startsWith("q=", ignoreCase = true) }
+            ?.substring(2)
+            ?.let { Uri.decode(it) }
+        if (q != null) {
+            val qPair = q.split(",")
+            if (qPair.size >= 2) {
+                val qLat = qPair[0].trim().toDoubleOrNull()
+                val rest = qPair[1]
+                val paren = rest.indexOf('(')
+                val qLon = (if (paren >= 0) rest.substring(0, paren) else rest)
+                    .trim().toDoubleOrNull()
+                if (lat == null || lon == null || (lat == 0.0 && lon == 0.0)) {
+                    lat = qLat
+                    lon = qLon
+                }
+                val close = rest.lastIndexOf(')')
+                if (label.isEmpty() && paren >= 0 && close > paren) {
+                    label = rest.substring(paren + 1, close)
+                }
+            }
+        }
+        return buildGeoTarget(lat, lon, label)
+    }
+
+    private fun parseLocationExtra(intent: Intent): Map<String, Any>? {
+        val locationExtraKey = "android.intent.extra.LOCATION"
+        val location = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(locationExtraKey, Location::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra<Location>(locationExtraKey)
+        } ?: return null
+        return buildGeoTarget(
+            location.latitude,
+            location.longitude,
+            intent.getStringExtra(Intent.EXTRA_TITLE) ?: "",
+        )
+    }
+
+    private fun buildGeoTarget(lat: Double?, lon: Double?, label: String): Map<String, Any>? {
+        if (lat == null || lon == null) return null
+        if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
+        if (lat == 0.0 && lon == 0.0) return null
+        return mapOf("latitude" to lat, "longitude" to lon, "label" to label)
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, gpxChannelName)
             .setMethodCallHandler { call, result ->
-                if (pendingGpxResult != null) {
+                if (pendingFileResult != null) {
                     result.error("BUSY", "上一个文件操作尚未完成", null)
                     return@setMethodCallHandler
                 }
                 when (call.method) {
-                    "pickGpx" -> {
-                        pendingGpxResult = result
-                        pendingGpxMode = requestOpenGpx
-                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                            addCategory(Intent.CATEGORY_OPENABLE)
-                            type = "*/*"
-                        }
-                        startActivityForResult(intent, requestOpenGpx)
-                    }
-
-                    "saveGpx" -> {
-                        val name = call.argument<String>("suggestedName")
-                            ?: "ride.gpx"
-                        val content = call.argument<String>("content") ?: ""
-                        pendingGpxResult = result
-                        pendingGpxMode = requestSaveGpx
-                        pendingGpxName = name
-                        pendingGpxContent = content
-                        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                            addCategory(Intent.CATEGORY_OPENABLE)
-                            type = "application/gpx+xml"
-                            putExtra(Intent.EXTRA_TITLE, name)
-                        }
-                        startActivityForResult(intent, requestSaveGpx)
-                    }
-
+                    "pickGpx" -> openFile(requestOpenGpx, result)
+                    "saveGpx" -> createFile(
+                        requestSaveGpx,
+                        call.argument<String>("suggestedName") ?: "ride.gpx",
+                        call.argument<String>("content") ?: "",
+                        "application/gpx+xml",
+                        result,
+                    )
                     else -> result.notImplemented()
                 }
             }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, backupChannelName)
+            .setMethodCallHandler { call, result ->
+                if (pendingFileResult != null) {
+                    result.error("BUSY", "上一个文件操作尚未完成", null)
+                    return@setMethodCallHandler
+                }
+                when (call.method) {
+                    "pickBackup" -> openFile(requestOpenBackup, result)
+                    "saveBackup" -> createFile(
+                        requestSaveBackup,
+                        call.argument<String>("suggestedName") ?: "ride_backup.json",
+                        call.argument<String>("content") ?: "",
+                        "application/json",
+                        result,
+                    )
+                    else -> result.notImplemented()
+                }
+            }
+
+        navigationIntentChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            navigationIntentChannelName,
+        )
+        navigationIntentChannel?.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "consumePending" -> {
+                    result.success(pendingGeoTarget)
+                    pendingGeoTarget = null
+                }
+                else -> result.notImplemented()
+            }
+        }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, notificationChannelName)
             .setMethodCallHandler { call, result ->
@@ -174,6 +299,34 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    private fun openFile(requestCode: Int, result: MethodChannel.Result) {
+        pendingFileResult = result
+        pendingFileMode = requestCode
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        startActivityForResult(intent, requestCode)
+    }
+
+    private fun createFile(
+        requestCode: Int,
+        name: String,
+        content: String,
+        mimeType: String,
+        result: MethodChannel.Result,
+    ) {
+        pendingFileResult = result
+        pendingFileMode = requestCode
+        pendingFileContent = content
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = mimeType
+            putExtra(Intent.EXTRA_TITLE, name)
+        }
+        startActivityForResult(intent, requestCode)
     }
 
     /** Android 8+ 启动前台服务必须用 startForegroundService。 */
@@ -284,30 +437,32 @@ class MainActivity : FlutterActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != pendingGpxMode) return
-        val result = pendingGpxResult ?: return
-        pendingGpxResult = null
-        pendingGpxMode = 0
+        if (requestCode != pendingFileMode) return
+        val result = pendingFileResult ?: return
+        pendingFileResult = null
+        pendingFileMode = 0
 
         if (resultCode != Activity.RESULT_OK || data?.data == null) {
             // 用户取消：导出返回 false，导入返回 null。
-            result.success(if (requestCode == requestSaveGpx) false else null)
+            result.success(if (requestCode == requestSaveGpx || requestCode == requestSaveBackup) false else null)
+            pendingFileContent = null
             return
         }
 
         try {
             val uri: Uri = data.data!!
             when (requestCode) {
-                requestOpenGpx -> {
-                    val name = queryDisplayName(uri) ?: "import.gpx"
+                requestOpenGpx, requestOpenBackup -> {
+                    val fallback = if (requestCode == requestOpenGpx) "import.gpx" else "backup.json"
+                    val name = queryDisplayName(uri) ?: fallback
                     val content = contentResolver.openInputStream(uri)?.use {
                         it.bufferedReader(Charsets.UTF_8).readText()
                     } ?: throw IllegalStateException("无法读取所选文件")
                     result.success(mapOf("name" to name, "content" to content))
                 }
 
-                requestSaveGpx -> {
-                    val content = pendingGpxContent.orEmpty()
+                requestSaveGpx, requestSaveBackup -> {
+                    val content = pendingFileContent.orEmpty()
                     contentResolver.openOutputStream(uri)?.use {
                         it.write(content.toByteArray(Charsets.UTF_8))
                         it.flush()
@@ -316,11 +471,10 @@ class MainActivity : FlutterActivity() {
                 }
             }
         } catch (e: Exception) {
-            Log.e("GpxChannel", "文件操作失败", e)
+            Log.e("FileChannel", "文件操作失败", e)
             result.error("IO_ERROR", e.message ?: "文件操作失败", null)
         } finally {
-            pendingGpxName = null
-            pendingGpxContent = null
+            pendingFileContent = null
         }
     }
 

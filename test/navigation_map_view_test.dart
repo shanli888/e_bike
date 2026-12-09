@@ -11,6 +11,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_tencent_map/flutter_tencent_map.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// 假 GPS：直接注入当前位置与轨迹点，不触碰真实定位插件。
 class _FakeGps extends GpsService {
@@ -66,6 +67,7 @@ class _MapSnapshot {
 
 class _FakeMapController extends Fake implements TencentMapController {
   CameraUpdate? lastCameraUpdate;
+  TencentMapLocation? lastLocation;
 
   @override
   Future<void> moveCamera(
@@ -77,7 +79,9 @@ class _FakeMapController extends Fake implements TencentMapController {
   }
 
   @override
-  Future<void> updateMyLocation(TencentMapLocation location) async {}
+  Future<void> updateMyLocation(TencentMapLocation location) async {
+    lastLocation = location;
+  }
 }
 
 class _FakeNavigation extends TencentCyclingNavigation {
@@ -121,6 +125,7 @@ Widget _harness(
   _MapSnapshot snapshot, {
   bool active = true,
   RideSession? trackToNavigate,
+  CyclingDestination? destinationToNavigate,
   ValueChanged<NavigationCue?>? onCueChanged,
   TencentCyclingNavigation navigation = const TencentCyclingNavigation(),
 }) {
@@ -136,6 +141,7 @@ Widget _harness(
             active: active,
             navigation: navigation,
             trackToNavigate: trackToNavigate,
+            destinationToNavigate: destinationToNavigate,
             onCueChanged: onCueChanged,
             mapBuilder: ({
               Key? key,
@@ -175,6 +181,10 @@ Widget _harness(
 }
 
 void main() {
+  setUp(() {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+  });
+
   testWidgets('搜索目的地、预览、导航、偏航、到达和结束', (tester) async {
     final gps = _FakeGps()..setPosition(39.90, 116.40);
     addTearDown(gps.dispose);
@@ -192,7 +202,7 @@ void main() {
     snapshot.onMapCreated!(controller);
     final initialCameraUpdate = controller.lastCameraUpdate;
 
-    await tester.tap(find.text('目的地'));
+    await tester.tap(find.text('搜索目的地，或长按地图选点'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), '公园');
     await tester.tap(find.byTooltip('搜索'));
@@ -223,7 +233,7 @@ void main() {
     expect(arrow.icon, Icons.turn_right);
     expect(arrow.size, 52);
     expect(cues.last?.icon, Icons.turn_right);
-    expect(cues.last?.message, matches(RegExp(r'^\d+ 米后右转$')));
+    expect(cues.last?.message, matches(RegExp(r'^\d+米$')));
     gps.setPosition(39.902, 116.401);
     await tester.pump();
     expect(find.text('已偏离路线'), findsOneWidget);
@@ -235,7 +245,11 @@ void main() {
     expect(navigation.targets.last, navigation.targets.first);
     final camera = controller.lastCameraUpdate!.toJson() as List<dynamic>;
     expect(camera.first, 'newCameraPosition');
-    expect(camera[1]['bearing'], 90);
+    // 朝东（heading=90）时地图上方应朝东：腾讯 SDK 的 bearing 是地图自身
+    // 顺时针旋转角，需取 360 - 90 = 270。
+    expect(camera[1]['bearing'], 270);
+    // 蓝点箭头拿到的方向角是地理航向，不是相机旋转角。
+    expect(controller.lastLocation!.bearing, 90);
     await tester.pumpWidget(_harness(
       gps,
       snapshot,
@@ -253,31 +267,102 @@ void main() {
     await tester.tap(find.byTooltip('结束导航'));
     await tester.pump();
     expect(snapshot.polylines, isEmpty);
-    expect(find.text('目的地'), findsOneWidget);
+    expect(find.text('搜索目的地，或长按地图选点'), findsOneWidget);
   });
 
-  testWidgets('地图选点可直接开始导航，取消长按选点保留现有路线', (tester) async {
+  testWidgets('搜索面板空态显示历史，选择过的地点与关键词会保留', (tester) async {
+    final gps = _FakeGps()..setPosition(39.90, 116.40);
+    addTearDown(gps.dispose);
+    final snapshot = _MapSnapshot();
+    final navigation = _FakeNavigation();
+    await tester.pumpWidget(_harness(gps, snapshot, navigation: navigation));
+    snapshot.onMapCreated!(_FakeMapController());
+
+    final searchBar = find.byKey(const ValueKey('navigation-search-bar'));
+    expect(tester.getRect(searchBar).height, greaterThanOrEqualTo(42));
+
+    await tester.tap(searchBar);
+    await tester.pumpAndSettle();
+    expect(find.text('暂无历史记录'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), '公园');
+    await tester.tap(find.byTooltip('搜索'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('测试公园'));
+    await tester.pumpAndSettle();
+    expect(snapshot.polylines.single.id, 'cycling-route');
+
+    await tester.tap(find.byTooltip('取消路线'));
+    await tester.pump();
+    await tester.tap(searchBar);
+    await tester.pumpAndSettle();
+    expect(find.text('历史导航'), findsOneWidget);
+    expect(find.text('搜索记录'), findsOneWidget);
+    expect(find.text('测试公园'), findsOneWidget);
+    expect(find.text('公园'), findsOneWidget);
+
+    await tester.tap(find.text('测试公园'));
+    await tester.pumpAndSettle();
+    expect(snapshot.polylines.single.id, 'cycling-route');
+
+    await tester.tap(find.byTooltip('取消路线'));
+    await tester.pump();
+    await tester.tap(searchBar);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('删除 测试公园'));
+    await tester.pumpAndSettle();
+    expect(find.text('历史导航'), findsNothing);
+    expect(find.text('搜索记录'), findsOneWidget);
+  });
+
+  testWidgets('外部位置调起在定位就绪后自动规划并开始导航', (tester) async {
+    final gps = _FakeGps();
+    addTearDown(gps.dispose);
+    final snapshot = _MapSnapshot();
+    final navigation = _FakeNavigation();
+    const destination = CyclingDestination(
+      '微信位置',
+      '',
+      LatLng(39.91, 116.41),
+    );
+    await tester.pumpWidget(_harness(
+      gps,
+      snapshot,
+      navigation: navigation,
+      destinationToNavigate: destination,
+    ));
+    await tester.pumpAndSettle();
+    // 还没有定位时先不规划，等 GPS 到位。
+    expect(navigation.targets, isEmpty);
+    expect(snapshot.polylines, isEmpty);
+
+    gps.setPosition(39.90, 116.40);
+    await tester.pumpAndSettle();
+    expect(snapshot.polylines.single.id, 'cycling-route');
+    expect(navigation.targets, hasLength(1));
+    expect(navigation.targets.single, same(destination.position));
+    expect(find.byTooltip('结束导航'), findsOneWidget);
+  });
+
+  testWidgets('长按地图选点可直接导航，取消长按保留现有路线', (tester) async {
     final gps = _FakeGps()..setPosition(39.90, 116.40);
     addTearDown(gps.dispose);
     final navigation = _FakeNavigation();
     final snapshot = _MapSnapshot();
     await tester.pumpWidget(_harness(gps, snapshot, navigation: navigation));
     const point = LatLng(39.90, 116.42);
-    snapshot.onTap!(point);
-    await tester.pumpAndSettle();
-    expect(find.text('导航到这里？'), findsNothing);
 
-    await tester.tap(find.text('地图选点'));
+    // 长按任意地图点直接弹确认并开始导航，不再需要「地图选点」按钮。
+    snapshot.onLongPress!(point);
     await tester.pumpAndSettle();
-    expect(find.text('轻点地图选择目的地'), findsOneWidget);
-    snapshot.onTap!(point);
-    await tester.pumpAndSettle();
+    expect(find.text('导航到这里？'), findsOneWidget);
     await tester.tap(find.text('开始导航'));
     await tester.pumpAndSettle();
     expect(navigation.targets, [point]);
     expect(find.byTooltip('结束导航'), findsOneWidget);
     expect(find.byKey(const ValueKey('navigation-turn-arrow')), findsOneWidget);
 
+    // 导航中再次长按只弹确认；取消后保留当前路线。
     snapshot.onLongPress!(const LatLng(39.91, 116.43));
     await tester.pumpAndSettle();
     expect(find.text('导航到这里？'), findsOneWidget);
@@ -381,7 +466,76 @@ void main() {
     expect(find.text('开始导航'), findsOneWidget);
   });
 
+  testWidgets('导航中箭头朝上、地图随行进方向旋转，抖动被平滑', (tester) async {
+    final gps = _FakeGps()..setPosition(39.90, 116.40);
+    addTearDown(gps.dispose);
+    final snapshot = _MapSnapshot();
+    await tester.pumpWidget(_harness(
+      gps,
+      snapshot,
+      navigation: _FakeNavigation(),
+      trackToNavigate: roadbook,
+    ));
+    await tester.pumpAndSettle();
+    final controller = _FakeMapController();
+    snapshot.onMapCreated!(controller);
+    await tester.tap(find.text('开始导航'));
+    await tester.pumpAndSettle();
+
+    gps.setPosition(39.90, 116.4002, heading: 90, speed: 4);
+    await tester.pumpAndSettle();
+    var camera = controller.lastCameraUpdate!.toJson() as List<dynamic>;
+    expect(camera.first, 'newCameraPosition');
+    // 朝东：地图顺时针转 270°，屏幕上方朝东，蓝点箭头也朝东 → 屏幕朝上。
+    expect(camera[1]['bearing'], closeTo(270, 0.001));
+    expect(controller.lastLocation!.bearing, closeTo(90, 0.001));
+
+    // 航向摆动 5° 时先平滑，不立刻把地图转到新角度。
+    gps.setPosition(39.90, 116.4004, heading: 95, speed: 4);
+    await tester.pumpAndSettle();
+    camera = controller.lastCameraUpdate!.toJson() as List<dynamic>;
+    expect(camera[1]['bearing'], closeTo(268.25, 0.01));
+    expect(controller.lastLocation!.bearing, closeTo(91.75, 0.01));
+
+    // 掉头属于真实转向，直接对齐不拖沓。
+    gps.setPosition(39.90, 116.4006, heading: 260, speed: 4);
+    await tester.pumpAndSettle();
+    camera = controller.lastCameraUpdate!.toJson() as List<dynamic>;
+    expect(camera[1]['bearing'], closeTo(100, 0.01));
+    expect(controller.lastLocation!.bearing, closeTo(260, 0.01));
+
+    // 退出导航回到正北朝上。
+    await tester.tap(find.byTooltip('结束导航'));
+    await tester.pumpAndSettle();
+    camera = controller.lastCameraUpdate!.toJson() as List<dynamic>;
+    expect(camera[1]['bearing'], 0);
+  });
+
   group('NavigationMapState 纯逻辑', () {
+    test('GPS 航向换算为腾讯地图相机旋转角', () {
+      expect(NavigationMapState.cameraBearingFromHeading(0), 0);
+      expect(NavigationMapState.cameraBearingFromHeading(90), 270);
+      expect(NavigationMapState.cameraBearingFromHeading(180), 180);
+      expect(NavigationMapState.cameraBearingFromHeading(270), 90);
+      expect(NavigationMapState.cameraBearingFromHeading(360), 0);
+      expect(NavigationMapState.cameraBearingFromHeading(45.5), 314.5);
+    });
+
+    test('车头向上视角的相机角与航向换算一致', () {
+      expect(NavigationMapState.navigationBearing(0), 0);
+      expect(NavigationMapState.navigationBearing(90), 270);
+      expect(NavigationMapState.navigationBearing(300), 60);
+    });
+
+    test('航向平滑按最短弧插值，跨 0° 不回绕', () {
+      // 359° → 2°：从北侧转 3°，不能绕 357°。
+      expect(NavigationMapState.smoothHeading(359, 2, factor: 0.5),
+          closeTo(0.5, 0.001));
+      expect(NavigationMapState.smoothHeading(10, 30, factor: 0.5),
+          closeTo(20, 0.001));
+      expect(NavigationMapState.smoothHeading(90, 90), closeTo(90, 1e-9));
+    });
+
     test('无定位时相机使用国内默认中心', () {
       final state = NavigationMapState();
       final pos = state.initialCamera(_FakeGps()).target;
