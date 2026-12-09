@@ -452,26 +452,8 @@ void main() {
     });
   });
 
-  group('RideRecorder 坡度估算（GPS 高度差）', () {
-    test('坡度为高程差/水平距离百分比，夹到 ±100%', () {
-      expect(RideRecorder.computeSlopePercent(5, 100), closeTo(5, 1e-6));
-      expect(RideRecorder.computeSlopePercent(-4, 80), closeTo(-5, 1e-6));
-      expect(RideRecorder.computeSlopePercent(500, 100), 100);
-      expect(RideRecorder.computeSlopePercent(-500, 100), -100);
-    });
-
-    test('水平距离过小/过大或无有效值返回 null', () {
-      expect(RideRecorder.computeSlopePercent(3, 2), isNull);
-      expect(RideRecorder.computeSlopePercent(3, 201), isNull);
-      expect(RideRecorder.computeSlopePercent(double.nan, 50), isNull);
-    });
-
-    test('EMA 平滑：首帧直取，后续按 0.7/0.3 加权', () {
-      expect(RideRecorder.smoothSlope(null, 4), 4);
-      expect(RideRecorder.smoothSlope(4, 8), closeTo(5.2, 1e-6));
-      expect(RideRecorder.smoothSlope(-2, 2), closeTo(-0.8, 1e-6));
-    });
-
+  // 坡度窗口算法详见 test/slope_estimator_test.dart；这里只检查记录器状态。
+  group('RideRecorder 坡度状态', () {
     test('初始坡度为 null，结束复位', () async {
       final tmp = await Directory.systemTemp.createTemp('ride_slope_test_');
       addTearDown(() async {

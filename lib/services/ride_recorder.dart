@@ -8,6 +8,7 @@ import 'elevation_gain.dart';
 import 'ride_notification.dart';
 import 'ride_repository.dart';
 import 'ride_tracking_channel.dart';
+import 'slope_estimator.dart';
 import 'track_cleanup.dart';
 
 /// 骑行记录状态
@@ -176,22 +177,12 @@ class RideRecorder extends ChangeNotifier {
   double _descentM = 0;
   final ElevationGainCalculator _elevation = ElevationGainCalculator();
 
-  /// 实时坡度（百分比，上坡为正）。由相邻 GPS 点高程差 / 水平距离估算，
-  /// EMA 平滑以抑制 GPS 高程抖动；null 表示暂无有效数据。
+  /// 实时坡度（百分比，上坡为正）。由距离窗口内的 GPS 高程中值估算，
+  /// null 表示暂无有效数据。
   double? _slopePercent;
 
-  /// 由相邻两点的高程差与水平距离估算坡度百分比。
-  /// 水平距离 <3m 或 >200m 时返回 null（噪声 / 跳点），结果夹到 ±100%。
-  static double? computeSlopePercent(double deltaAltM, double horizontalM) {
-    if (horizontalM < 3 || horizontalM > 200) return null;
-    final value = deltaAltM / horizontalM * 100;
-    if (!value.isFinite) return null;
-    return value.clamp(-100.0, 100.0);
-  }
-
-  /// 用新采样值对旧坡度做 EMA 平滑；首次直接用采样值。
-  static double smoothSlope(double? old, double raw) =>
-      old == null ? raw : old * 0.7 + raw * 0.3;
+  /// 25m 距离窗口坡度估算器，隔离 GPS 高程噪声与定位跳点。
+  final SlopeEstimator _slopeEstimator = SlopeEstimator();
 
   final List<RidePoint> _points = <RidePoint>[];
   List<RidePoint> get points => List.unmodifiable(_points);
@@ -461,6 +452,7 @@ class RideRecorder extends ChangeNotifier {
     _descentM = 0;
     _elevation.resetAll();
     _slopePercent = null;
+    _slopeEstimator.reset();
     _autoPause.reset();
     _points.clear();
     _last = null;
@@ -549,7 +541,7 @@ class RideRecorder extends ChangeNotifier {
       _lastTick = null;
     }
 
-    // ② 实时坡度：相邻有效点的高程差 / 水平距离（百分比），EMA 平滑抑抖。
+    // ② 实时坡度：按 25m 距离窗口的中值高程估算，低速/跳点不更新。
     final prevForSlope = _last;
     if (prevForSlope != null && p.accuracy <= 50) {
       final meters = Geolocator.distanceBetween(
@@ -558,10 +550,12 @@ class RideRecorder extends ChangeNotifier {
         p.latitude,
         p.longitude,
       );
-      final raw = computeSlopePercent(p.altitude - prevForSlope.altitude, meters);
-      if (raw != null) {
-        _slopePercent = smoothSlope(_slopePercent, raw);
-      }
+      final slope = _slopeEstimator.add(
+        altitude: p.altitude,
+        horizontalM: meters,
+        speedKmh: speedKmh,
+      );
+      if (slope != null) _slopePercent = slope;
     }
 
     // 采样点：暂停时也记录轨迹，但不累加移动指标（减速带/红灯不虚增里程）

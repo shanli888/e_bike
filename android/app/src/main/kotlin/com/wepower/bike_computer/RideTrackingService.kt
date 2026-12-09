@@ -139,8 +139,9 @@ class RideTrackingService : Service() {
     private var maxSpeedKmh = 0.0
     private var ascentM = 0.0
     private var descentM = 0.0
-    // 实时坡度：相邻有效点高差/水平距离，EMA 平滑；null 表示暂无有效数据。
+    // 实时坡度：25m 距离窗口中值高程估算；null 表示暂无有效数据。
     private var slopePercent: Double? = null
+    private val slopeEstimator = SlopeEstimator()
     // 高程按 25m 距离窗口取中值，避免逐点差分把 GPS 高程抖动累加成假爬升。
     private val elevationWindow = mutableListOf<Double>()
     private var elevationWindowDistanceM = 0.0
@@ -338,6 +339,7 @@ class RideTrackingService : Service() {
         ascentM = 0.0
         descentM = 0.0
         slopePercent = null
+        slopeEstimator.reset()
         resetElevationWindow()
         lowSpeedCount = 0
         statusText = "未开始"
@@ -486,15 +488,13 @@ class RideTrackingService : Service() {
             seedElevation(location)
         } else if (accuracy <= 50f) {
             val meters = distanceBetween(prev, location)
-            // 实时坡度：高差/水平距离，与 Dart 端同口径（3~200m、±100%、EMA 0.7/0.3）。
-            if (meters >= 3 && meters <= 200 &&
-                location.hasAltitude() && prev.hasAltitude()) {
-                val raw = ((location.altitude - prev.altitude) / meters * 100.0)
-                    .coerceIn(-100.0, 100.0)
-                if (raw.isFinite()) {
-                    slopePercent = if (slopePercent == null) raw
-                    else slopePercent!! * 0.7 + raw * 0.3
-                }
+            // 实时坡度：25m 距离窗口，与 Dart 端同口径（中值高程、±45% 外视为无效）。
+            if (location.hasAltitude() && prev.hasAltitude()) {
+                slopeEstimator.add(
+                    altitude = location.altitude,
+                    horizontalM = meters,
+                    speedKmh = speedKmh
+                )?.let { slopePercent = it }
             }
             if (meters >= 1 && meters < 200) {
                 distanceKm += meters / 1000.0
